@@ -82,6 +82,17 @@ def _project_hits(hits, payload, origin, persona):
             and meta.get("disclosed", True)
             and not meta.get("atom_types")
             and not meta.get("retrieved_atom_ids")
+            # Rendering an event strips its metadata. Keep the whole affected
+            # component native when that would drop facts, identity or time.
+            and not any(
+                meta.get(field)
+                for field in (
+                    "key_facts",
+                    "participant_identities",
+                    "participants",
+                    "time_tags",
+                )
+            )
         ):
             source = _source(hit["id"], hit["content"], meta)
             eligible[source.key] = source
@@ -194,13 +205,14 @@ class PluginOrganize:
                 validate()
                 store = OrganizeStore(db, before_write=validate)
                 service = OrganizeService(store, check, RLock())
+                # This connection is private to the request. A replay returns
+                # a receipt without inserting a revision, even in a write race.
+                changes = db.total_changes
                 result = getattr(service, method)(grant, origin, *args)
-                if method == "pending":
-                    result["batch"] = store.load(bound.scope)[0]
-                return result
+                return result, db.total_changes != changes
 
-        result = await asyncio.to_thread(run)
-        if method in ("publish", "undo"):
+        result, changed = await asyncio.to_thread(run)
+        if method in ("publish", "undo") and changed:
             self._active[origin, persona] = key.id
         elif method == "pending" and result["batch"]:
             self._active.setdefault((origin, persona), key.id)

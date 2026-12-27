@@ -165,6 +165,9 @@ class PluginRecall:
 
 def _visible(meta, origin, persona):
     """Shared scopes may contain other origins or ambiguous merged records."""
+    window = meta.get("source_window")
+    if isinstance(window, dict) and window.get("session_id") not in (None, "", origin):
+        return False
     return (
         meta.get("visibility", "public") == "public"
         and not meta.get("source_windows")

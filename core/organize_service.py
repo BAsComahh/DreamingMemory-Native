@@ -91,7 +91,7 @@ class OrganizeService:
     def pending(self, grant, origin, cursor=None, limit=20):
         _limit(limit)
         with self.lock:
-            _, _, stamp, _, pending = self._state(grant, origin)
+            _, batch, stamp, _, pending = self._state(grant, origin)
             offset = 0
             if cursor is not None:
                 if type(cursor) is not list or len(cursor) != 2 or cursor[0] != stamp:
@@ -103,6 +103,7 @@ class OrganizeService:
             end = offset + len(page)
             return {
                 "revision": stamp,
+                "batch": batch,
                 "next": [stamp, end] if end < len(pending) else None,
                 "items": [
                     {"id": d.key, "version": d.version, "parts": list(d.parts)}
