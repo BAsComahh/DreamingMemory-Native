@@ -34,7 +34,7 @@ from .agentic_recall_types import (
     parse_source_timestamp,
     participant_time,
 )
-from .engine_context import EngineService
+from .engine_context import EngineService, replacement_changed
 
 _CANDIDATE_LIMIT = 120
 _PARTICIPANT_PAGE_SIZE = 200
@@ -96,6 +96,7 @@ class AgenticRecallService(EngineService):
                 if context is not None and context.budget_truncated:
                     trace.budget_truncated = True
         try:
+            epoch = getattr(self, "organize_epoch", 0)
             outcome = await self._search_memories_agentic_impl(
                 target=target,
                 query=query,
@@ -111,6 +112,8 @@ class AgenticRecallService(EngineService):
                 cursor=cursor,
                 track_access=track_access,
             )
+            if replacement_changed(self, epoch):
+                outcome = AgenticRecallOutcome([], "no_candidates")
         except asyncio.CancelledError:
             if trace is not None and recorder is not None:
                 trace.notes.append("cancelled")

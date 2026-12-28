@@ -44,7 +44,8 @@ class IndexValidator(IndexVectorRebuildMixin):
     DEFAULT_MAX_FAILURE_RATIO = 0.02
     VECTOR_SCHEMA_VERSION = "document-vector-v2"
     ACTIVE_DOCUMENT_SQL = (
-        "COALESCE(json_extract(metadata, '$.status'), 'active') = 'active'"
+        # Keep an undoable source indexed but ineligible for search.
+        "COALESCE(json_extract(metadata, '$.status'), 'active') IN ('active', 'organized')"
     )
 
     def get_provider_fingerprint(self) -> str:

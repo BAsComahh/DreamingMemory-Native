@@ -381,6 +381,37 @@ test("organizing requires a separate revocable grant for one private chat and pe
   }
 });
 
+test("replacement explicitly warns about native writes and has its own permission", async () => {
+  const { page, root, calls } = setup({ externalDisabled: true, pluginService: true });
+  try {
+    await page.activateTab("external");
+    assert.doesNotMatch(root.innerHTML, /diag\.allowReplace/);
+    page._onChange({ target: { dataset: { keyField: "mode" }, value: "replace" } });
+    assert.match(root.innerHTML, /diag\.replaceHint.*diag\.replaceUndo/);
+    assert.match(root.innerHTML, /diag-key-write/);
+    assert.match(root.innerHTML, /diag\.allowReplace/);
+    assert.doesNotMatch(root.innerHTML, /diag\.organizeHint|diag\.allowOrganize/);
+    const form = { name: "native", mode: "replace", scopes: "host:FriendMessage:alice", personas: "tea", write: "2" };
+    assert.equal(await page.createKey({ ...form, scopes: "host:GroupMessage:alice" }), null);
+    assert.equal(await page.createKey({ ...form, personas: "tea,coffee" }), null);
+    assert.ok(!calls.some((c) => c.method === "POST"));
+    await page.createKey(form);
+    const create = calls.find((c) => c.method === "POST" && c.path === "external/keys");
+    assert.deepEqual(create.body, {
+      name: "native", mode: "replace", scopes: ["plugin:replace"],
+      allowed_scopes: [form.scopes], allowed_personas: ["tea"], write_limit_per_min: 2,
+    });
+    assert.equal(page.keyForm.mode, "plugin");
+    page.external.keys = [{ ...create.body, id: "k3", rate_limit_per_min: 60 }];
+    page.render();
+    assert.match(root.innerHTML, /diag\.replace<div class="diag-meta">tea · host:FriendMessage:alice/);
+    assert.match(root.innerHTML, /diag\.rateLimit 60\/2/);
+    assert.match(root.innerHTML, /data-diag-action="key-revoke" data-key-id="k3"/);
+  } finally {
+    teardown();
+  }
+});
+
 test("creates an external key and keeps the one-time token only until dismissed", async () => {
   const { page, root, calls } = setup();
   try {

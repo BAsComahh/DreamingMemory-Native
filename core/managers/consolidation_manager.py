@@ -114,6 +114,8 @@ class MemoryConsolidationManager:
             group = []
             for doc in documents:
                 meta = safe_json_dict(doc["metadata"])
+                if meta.get("organize_batch"):
+                    raise ValueError("Undo the replacement before merging its members")
                 if (meta.get("status") or "active") != "active" or meta.get(
                     "superseded_by"
                 ) is not None:

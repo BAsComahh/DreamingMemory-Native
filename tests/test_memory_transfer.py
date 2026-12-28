@@ -64,6 +64,20 @@ def test_csv_round_trip_preserves_metadata_and_source():
     assert entry.source_messages[0]["role"] == "user"
 
 
+def test_portable_import_cannot_detach_managed_records_from_their_sources():
+    records = [_record() for _ in range(4)]
+    records[0]["metadata"]["status"] = "organized"
+    records[1]["metadata"].update(status="active", organize_batch="event")
+    records[2]["metadata"]["status"] = "organize_retired"
+    for content, fmt in (
+        (serialize_transfer_json(records, "2026-08-01"), "json"),
+        (serialize_transfer_csv(records), "csv"),
+    ):
+        entries, errors = parse_transfer_content(content, fmt)
+        assert len(entries) == 1
+        assert [error["index"] for error in errors] == [0, 1, 2]
+
+
 def test_csv_with_utf8_bom_is_supported():
     content = "\ufeff" + serialize_transfer_csv([_record()])
 

@@ -11,6 +11,13 @@ from typing import Any
 from ..retrieval.hybrid_retriever import HybridResult
 
 
+def replacement_changed(engine, epoch) -> bool:
+    """A read overlapping either edge of a replacement must not release old hits."""
+    return isinstance(epoch, int) and (
+        epoch % 2 == 1 or epoch != getattr(engine, "organize_epoch", 0)
+    )
+
+
 def clone_json_value(value: Any) -> Any:
     """Fast recursive clone for JSON-like metadata without copy.deepcopy overhead."""
     if value is None or isinstance(value, (str, int, float, bool)):
@@ -84,7 +91,10 @@ class RecallCache:
         cache_key: tuple[Any, ...],
         results: list[HybridResult],
     ) -> None:
-        if not self.active:
+        # A managed result can retire when a different row (its source) changes.
+        if not self.active or any(
+            (hit.metadata or {}).get("organize_batch") for hit in results
+        ):
             return
         self.entries[cache_key] = (time.time(), clone_hybrid_results(results))
         self.entries.move_to_end(cache_key)
@@ -107,6 +117,12 @@ class EngineService:
 
     def __init__(self, ctx: Any) -> None:
         object.__setattr__(self, "_ctx", ctx)
+
+    def _invalidate_retired(self) -> None:
+        # A SQL trigger may have retired related events. Keep a concurrent
+        # replacement's odd/even marker while fencing outstanding reads.
+        self.organize_epoch = getattr(self, "organize_epoch", 0) + 2
+        self._invalidate_search_cache()
 
     def __getattribute__(self, name: str) -> Any:
         if name != "_ctx" and not (name.startswith("__") and name.endswith("__")):

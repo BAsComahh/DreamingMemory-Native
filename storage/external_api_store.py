@@ -23,6 +23,7 @@ API_KEY_PREFIX = "lm_"
 API_KEY_TOKEN_BYTES = 32
 API_KEY_DISPLAY_PREFIX_LENGTH = 8
 ORGANIZE_SCOPE = "plugin:organize"
+REPLACE_SCOPE = "plugin:replace"
 # Idempotency records are only useful for client retry windows; keep a month.
 IDEMPOTENCY_RETENTION_SECONDS = 30 * 24 * 3600
 
@@ -115,13 +116,13 @@ class ExternalApiKey:
 
     @property
     def is_plugin_grant(self) -> bool:
-        return self.scopes in (["plugin:read"], [ORGANIZE_SCOPE])
+        return self.scopes in (["plugin:read"], [ORGANIZE_SCOPE], [REPLACE_SCOPE])
 
     def can_read(self) -> bool:
-        return "read" in self.scopes and ORGANIZE_SCOPE not in self.scopes
+        return "read" in self.scopes and not _has_organizer_scope(self.scopes)
 
     def can_write(self) -> bool:
-        return "write" in self.scopes and ORGANIZE_SCOPE not in self.scopes
+        return "write" in self.scopes and not _has_organizer_scope(self.scopes)
 
     def to_public_dict(self) -> dict[str, Any]:
         """Serialize without the secret hash; safe for listings and commands."""
@@ -131,6 +132,7 @@ class ExternalApiKey:
             "key_prefix": self.key_prefix,
             "scopes": list(self.scopes),
             **({"mode": "organize"} if self.scopes == [ORGANIZE_SCOPE] else {}),
+            **({"mode": "replace"} if self.scopes == [REPLACE_SCOPE] else {}),
             "allowed_personas": list(self.allowed_personas)
             if self.allowed_personas is not None
             else None,
@@ -145,9 +147,13 @@ class ExternalApiKey:
         }
 
 
+def _has_organizer_scope(scopes: list[str]) -> bool:
+    return ORGANIZE_SCOPE in scopes or REPLACE_SCOPE in scopes
+
+
 def _row_to_key(row: Any) -> ExternalApiKey:
     scopes = _load_list(row["scopes"]) or []
-    organizer = ORGANIZE_SCOPE in scopes
+    organizer = _has_organizer_scope(scopes)
     return ExternalApiKey(
         id=int(row["id"]),
         name=str(row["name"]),
@@ -208,15 +214,16 @@ class ExternalApiStore:
         if "write" in scopes:
             scopes = [*scopes, "read"]
         normalized_scopes = [scope for scope in ("read", "write") if scope in scopes]
-        if ORGANIZE_SCOPE in scopes:
-            if scopes != [ORGANIZE_SCOPE] or not valid_organizer_binding(
-                allowed_scopes, allowed_personas
-            ):
+        if _has_organizer_scope(scopes):
+            if scopes not in (
+                [ORGANIZE_SCOPE],
+                [REPLACE_SCOPE],
+            ) or not valid_organizer_binding(allowed_scopes, allowed_personas):
                 raise ExternalApiStoreError(
                     "Organizer grants require an exclusive scope, one FriendMessage "
                     "origin and one persona"
                 )
-            normalized_scopes = [ORGANIZE_SCOPE]
+            normalized_scopes = list(scopes)
         elif scopes == ["plugin:read"]:
             normalized_scopes = scopes
         if not normalized_scopes:
@@ -400,6 +407,7 @@ __all__ = [
     "ExternalApiStore",
     "ExternalApiStoreError",
     "ORGANIZE_SCOPE",
+    "REPLACE_SCOPE",
     "generate_api_key",
     "hash_api_key",
     "key_display_prefix",

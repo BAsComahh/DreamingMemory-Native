@@ -9,6 +9,7 @@ from astrbot.api.star import ServiceUnavailableError
 
 from ..service_protocol import MemoryHit
 from .astrbot_compat import active_message, is_synthetic_wakeup_event
+from .managers.engine_context import replacement_changed
 from .memory_scope import (
     PLATFORM_SCOPE_PREFIX,
     adapter_access,
@@ -88,12 +89,15 @@ class PluginRecall:
         plugin = self.plugin
         if plugin._terminating or not plugin.initializer.is_initialized:
             raise ServiceUnavailableError("LivingMemory is not ready")
+        engine = plugin.initializer.memory_engine
+        epoch = getattr(engine, "organize_epoch", 0)
         task = asyncio.create_task(
             self._read_granted(query, grant, origin, limit, ids=ids)
         )
         self._reads.add(task)
         try:
-            return await task
+            hits = await task
+            return [] if replacement_changed(engine, epoch) else hits
         except asyncio.CancelledError as exc:
             if plugin._terminating:
                 raise ServiceUnavailableError("LivingMemory was unloaded") from exc

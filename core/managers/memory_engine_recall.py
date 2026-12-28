@@ -26,7 +26,7 @@ from ..retrieval.route_execution import search_route
 from ..retrieval.vector_search import retrieve_documents
 from ..utils.json_utils import safe_json_dict
 from ..utils.number_utils import clamp_float
-from .engine_context import EngineService, RecallCache
+from .engine_context import EngineService, RecallCache, replacement_changed
 
 
 class MemoryRecallService(EngineService):
@@ -87,7 +87,8 @@ class MemoryRecallService(EngineService):
             trace = self._begin_recall_trace(recorder, query, scope_filter, persona_id)
             rejected = {}
         try:
-            return await self._search_memories_impl(
+            epoch = getattr(self, "organize_epoch", 0)
+            results = await self._search_memories_impl(
                 query,
                 k,
                 scope_filter,
@@ -98,6 +99,7 @@ class MemoryRecallService(EngineService):
                 rejected,
                 track_access,
             )
+            return [] if replacement_changed(self, epoch) else results
         except asyncio.CancelledError:
             if trace is not None and recorder is not None:
                 trace.notes.append("cancelled")
@@ -562,7 +564,10 @@ class MemoryRecallService(EngineService):
                 metadata = {}
             status = str(metadata.get("status") or "active")
             if status != "active" and not (
-                archived_scopes and metadata.get("session_id") in archived_scopes
+                status == "archived"
+                and not metadata.get("organize_batch")
+                and archived_scopes
+                and metadata.get("session_id") in archived_scopes
             ):
                 if rejected is not None:
                     rejected["status"] = rejected.get("status", 0) + 1

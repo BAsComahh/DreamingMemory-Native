@@ -1,4 +1,4 @@
-"""Opt-in private-chat organization. Keep the document and search indexes intact."""
+"""Opt-in private-chat views and separately authorized native replacements."""
 
 import asyncio
 import json
@@ -8,12 +8,15 @@ from contextlib import closing
 from pathlib import Path
 from threading import RLock
 from typing import Any
+from uuid import uuid4
 
 from astrbot.api import logger
 from astrbot.api.platform import MessageSession, MessageType
 from astrbot.api.star import ServiceUnavailableError
 
+from ..storage import organize_replacement
 from ..storage.organize_store import OrganizeStore
+from .managers.agentic_recall_types import parse_source_timestamp
 from .memory_scope import (
     PLATFORM_SCOPE_PREFIX,
     adapter_access,
@@ -22,14 +25,17 @@ from .memory_scope import (
 from .organize_service import Access, OrganizeService, Source, _digest, _project
 from .plugin_recall import _visible
 from .utils.formatting import _MAX_INJECTION_ENTRY_CHARS, _memory_injection_content
+from .utils.json_utils import safe_json_dict
 
 
-def _source(doc_id, content, meta):
+def _source(doc_id, content, meta, *, replace=False):
     text = _memory_injection_content(content, meta)
     parts = tuple(re.findall(r"[^。！？；\n]*[。！？；\n]|[^。！？；\n]+$", text))
     return Source(
         int(doc_id),
-        _digest([meta.get("create_time"), meta.get("session_id"), text]),
+        organize_replacement.document_stamp(content, meta)
+        if replace
+        else _digest([meta.get("create_time"), meta.get("session_id"), text]),
         parts,
     )
 
@@ -38,7 +44,72 @@ def _scope(key, origin, persona):
     return _digest([key.id, key.created_at, origin, persona])
 
 
-def _validate_sources(db, sources, origin, persona):
+def _replaceable(meta, origin):
+    # Whole-document facts and identities cannot be assigned to arbitrary parts.
+    return (
+        meta.get("session_id") == origin
+        and isinstance(meta.get("create_time"), (int, float))
+        and isinstance(meta.get("time_tags") or [], list)
+        and all(isinstance(tag, str) for tag in meta.get("time_tags") or ())
+        and not meta.get("organize_batch")
+        and not any(
+            meta.get(k) for k in ("key_facts", "participant_identities", "participants")
+        )
+    )
+
+
+def _outputs(plan, live, origin, batch):
+    metadata = {row.doc_id: row.metadata for row in live}
+    owners = {
+        event: list(dict.fromkeys(k for k, _, _ in refs))
+        for event, refs in plan.events.items()
+    }
+    joined = {k for keys in owners.values() if len(keys) > 1 for k in keys}
+    if not joined or len(owners) > 20:
+        raise ValueError("Expected 1-20 outputs including a cross-document event")
+    for event, keys in owners.items():
+        text = plan.texts[event]
+        if (
+            not text.strip()
+            or len(text) > _MAX_INJECTION_ENTRY_CHARS
+            or not joined.issuperset(keys)
+        ):
+            raise ValueError("Unsafe event length or unrelated standalone document")
+        tags = list(
+            dict.fromkeys(
+                tag for k in keys for tag in metadata[k].get("time_tags") or ()
+            )
+        )
+        timeline = {}
+        for field, bound in (("source_time_start", min), ("source_time_end", max)):
+            timestamps = [
+                stamp
+                for k in keys
+                if (stamp := parse_source_timestamp(metadata[k].get(field))) is not None
+            ]
+            if len(timestamps) == len(keys):
+                timeline[field] = bound(timestamps)
+        yield (
+            text,
+            {
+                **timeline,
+                "status": "organize_staged",
+                "organize_batch": batch,
+                "consolidated_from": keys,
+                "persona_id": metadata[keys[0]]["persona_id"],
+                "session_id": origin,
+                "adapter_id": origin.partition(":")[0],
+                "visibility": "public",
+                "disclosed": True,
+                "source_session_id": origin,
+                "time_tags": tags,
+                "create_time": max(metadata[k]["create_time"] for k in keys),
+                "importance": max(metadata[k].get("importance", 0.5) for k in keys),
+            },
+        )
+
+
+def _validate_sources(db, sources, origin, persona, *, replace=False):
     """Check the selected source versions again under SQLite's write lock."""
     if not sources:
         return
@@ -57,7 +128,7 @@ def _validate_sources(db, sources, origin, persona):
             and meta.get("disclosed", True)
             and not meta.get("atom_types")
         ):
-            current[key] = _source(key, text, meta)
+            current[key] = _source(key, text, meta, replace=replace)
     if any(current.get(s.key) != s for s in sources):
         raise ValueError("source snapshot changed")
     if db.execute(
@@ -127,24 +198,31 @@ class PluginOrganize:
         self.recall = recall
         self._active: dict[tuple[str, str], int] = {}
 
-    async def pending(self, *, grant, origin, cursor=None, limit=20):
-        return await self._run("pending", grant, origin, cursor, limit)
+    async def pending(self, *, grant, origin, cursor=None, limit=20, replace=False):
+        return await self._run("pending", grant, origin, cursor, limit, replace=replace)
 
     async def candidates(self, source_id, part, *, grant, origin, limit=5):
         return await self._run("candidates", grant, origin, source_id, part, limit)
 
-    async def publish(self, revision, request_id, groups, *, grant, origin):
-        return await self._run("publish", grant, origin, revision, request_id, groups)
+    async def publish(
+        self, revision, request_id, groups, *, grant, origin, replace=False
+    ):
+        return await self._run(
+            "publish", grant, origin, revision, request_id, groups, replace=replace
+        )
 
-    async def undo(self, revision, batch, *, grant, origin):
-        return await self._run("undo", grant, origin, revision, batch)
+    async def undo(self, revision, batch, *, grant, origin, replace=False):
+        return await self._run("undo", grant, origin, revision, batch, replace=replace)
 
-    async def _run(self, method, grant, origin, *args):
+    async def _run(self, method, grant, origin, *args, replace=False):
         plugin = self.plugin
         if plugin._terminating or not plugin.initializer.is_initialized:
             raise ServiceUnavailableError("LivingMemory is not ready")
         api = plugin.page_api.external_handler.get_service()
-        key = await api.authorize_organizer(grant, write=method in ("publish", "undo"))
+        if type(replace) is not bool:
+            raise ValueError("replace must be a boolean")
+        write = method in ("publish", "undo")
+        key = await api.authorize_organizer(grant, write=write, replace=replace)
         event = self.recall._event(key, origin)
         if MessageSession.from_str(origin).message_type != MessageType.FRIEND_MESSAGE:
             raise PermissionError("private conversations only")
@@ -159,6 +237,14 @@ class PluginOrganize:
             or key.allowed_scopes != [origin]
             or not access.scope
             or access.scope.startswith(PLATFORM_SCOPE_PREFIX)
+            or (
+                replace
+                and (
+                    access.scope != origin
+                    or access.recall_persona_id != persona
+                    or access.extra_read_scopes
+                )
+            )
         ):
             raise PermissionError("unavailable scope")
         engine = api.memory_engine
@@ -166,21 +252,28 @@ class PluginOrganize:
             rows = await engine.recall_service._get_recent_memory_results(
                 201, access.scope, persona, origin=origin
             )
-            if len(rows) > 200:
+            if not replace and len(rows) > 200:
                 raise ValueError("scope exceeds the organization preview limit")
-            live = await engine.agentic_service._apply_agentic_atom_policy(rows)
+            live = await engine.agentic_service._apply_agentic_atom_policy(rows[:200])
         sources = tuple(
-            _source(r.doc_id, r.content, r.metadata)
+            _source(r.doc_id, r.content, r.metadata, replace=replace)
             for r in reversed(live)
             if _visible(r.metadata, origin, persona)
             and r.metadata.get("disclosed", True)
             and not r.metadata.get("retrieved_atom_ids")
             and not r.metadata.get("atom_types")
+            and (not replace or _replaceable(r.metadata, origin))
         )
-        bound = Access(_scope(key, origin, persona), sources, automatic=True)
+        # A fresh, equally restricted replacement grant can undo after revocation.
+        scope = (
+            _digest(["replace", origin, persona])
+            if replace
+            else _scope(key, origin, persona)
+        )
+        bound = Access(scope, sources, automatic=True, replace=replace)
         path = Path(engine.db_path).resolve().as_uri() + "?mode=rw"
 
-        def run():
+        def run(plan=None, staged=None, batch=None, vectors=None, *, recheck=False):
             with closing(sqlite3.connect(path, uri=True, timeout=1)) as db:
 
                 def check(*_):
@@ -193,30 +286,143 @@ class PluginOrganize:
                         plugin._terminating
                         or not row
                         or [json.loads(s) for s in row]
-                        != [["plugin:organize"], [origin], [persona]]
+                        != [key.scopes, [origin], [persona]]
                     ):
                         raise PermissionError("revoked organization grant")
                     return bound
 
                 def validate():
                     check()
-                    _validate_sources(db, sources, origin, persona)
+                    _validate_sources(db, sources, origin, persona, replace=replace)
 
-                validate()
+                if recheck:
+                    validate()
+                    return None, False
                 store = OrganizeStore(db, before_write=validate)
                 service = OrganizeService(store, check, RLock())
+                if replace and method == "publish":
+                    if plan is None:
+                        prepared = service.prepare(grant, origin, *args)
+                        if not isinstance(prepared, int):
+                            validate()
+                        return prepared, False
+                    changes = db.total_changes
+                    receipt = store.commit(
+                        scope,
+                        plan.revision,
+                        args[1],
+                        plan.fingerprint,
+                        json.dumps(plan.events),
+                        apply=lambda: organize_replacement.activate(
+                            db, plan, staged, batch, vectors
+                        ),
+                    )
+                    return receipt, db.total_changes != changes
+                if replace and method == "undo":
+                    receipt = service.undo(
+                        grant,
+                        origin,
+                        *args,
+                        apply=lambda: organize_replacement.restore(
+                            db, scope, args[1], vectors
+                        ),
+                    )
+                    return receipt, True
+                validate()
                 # This connection is private to the request. A replay returns
                 # a receipt without inserting a revision, even in a write race.
                 changes = db.total_changes
                 result = getattr(service, method)(grant, origin, *args)
                 return result, db.total_changes != changes
 
+        if replace and write:
+            return await self._switch(method, run, event, access, live)
         result, changed = await asyncio.to_thread(run)
+        if replace:
+            return result
         if method in ("publish", "undo") and changed:
             self._active[origin, persona] = key.id
-        elif method == "pending" and result["batch"]:
+        elif method == "pending" and isinstance(result, dict) and result["batch"]:
             self._active.setdefault((origin, persona), key.id)
         return result
+
+    async def _switch(self, method, run, event, access, live):
+        init = self.plugin.initializer
+        engine, validator = init.memory_engine, init.index_validator
+        origin = event.unified_msg_origin
+        manager = init.consolidation_manager
+
+        async def check_access():
+            if access != await resolve_event_memory_access(
+                self.plugin.config_manager, self.plugin.context, event
+            ):
+                raise PermissionError("Memory access changed")
+
+        async with (
+            manager._run_lock,
+            manager.write_lock,
+            validator._maintenance_lock,
+            engine.organize_edit_lock,
+        ):
+            plan = (await asyncio.to_thread(run))[0] if method == "publish" else None
+            if isinstance(plan, int):
+                return plan  # A matching receipt never creates a second vector.
+            batch = uuid4().hex
+            staged = {}
+            try:
+                if plan:
+                    outputs = list(_outputs(plan, live, origin, batch))
+                    with adapter_access(
+                        self.plugin.config_manager, origin.partition(":")[0]
+                    ):
+                        for text, meta in outputs:
+                            await asyncio.to_thread(run, recheck=True)
+                            await check_access()
+                            doc_id = await engine.add_memory(
+                                text,
+                                origin,
+                                persona_id=access.persona_id,
+                                metadata=meta,
+                                atoms=[],
+                                preserve_create_time=True,
+                            )
+                            staged[doc_id] = (text, meta)
+                    for persister in init._index_persisters:
+                        await persister.flush_now()
+                vectors = validator._get_vector_ids()
+                if vectors is None:
+                    raise ValueError("Cannot verify organization index")
+                await check_access()
+                # Never expose an earlier result while the SQLite worker switches rows.
+                engine.organize_epoch += 1
+                try:
+                    task = asyncio.create_task(
+                        asyncio.to_thread(run, plan, staged, batch, vectors)
+                    )
+                    try:
+                        result, applied = await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        await task
+                        raise
+                finally:
+                    engine.recall_cache.invalidate()
+                    engine.organize_epoch += 1
+                if applied:
+                    staged.clear()
+                return result
+            finally:
+                # SQLite may have already committed even if the caller disappeared.
+                for doc_id in staged:
+                    try:
+                        row = await engine.get_memory(doc_id)
+                        meta = safe_json_dict(row["metadata"]) if row else {}
+                        if (
+                            meta.get("status") == "organize_staged"
+                            and meta.get("organize_batch") == batch
+                        ):
+                            await engine.delete_memory(doc_id)
+                    except Exception:
+                        logger.warning("Failed to remove inactive organization stage")
 
     async def project(self, origin, persona, hits):
         key_id = self._active.get((origin, persona))

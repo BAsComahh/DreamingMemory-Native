@@ -31,6 +31,16 @@ class Access:
     scope: str
     sources: tuple[Source, ...]
     automatic: bool = False
+    replace: bool = False
+
+
+@dataclass(frozen=True)
+class Plan:
+    scope: str
+    revision: int
+    fingerprint: str
+    events: dict
+    texts: dict = field(repr=False)
 
 
 def _digest(value):
@@ -85,7 +95,8 @@ class OrganizeService:
         ):
             raise ValueError("invalid trusted snapshot")
         stamp = _digest([auth.scope, origin, rev, manifest])
-        events, pending = _project(auth.sources, payload)
+        # Native replacements already removed their inputs from the active set.
+        events, pending = _project(auth.sources, "" if auth.replace else payload)
         return auth, rev, stamp, events, pending
 
     def pending(self, grant, origin, cursor=None, limit=20):
@@ -158,6 +169,19 @@ class OrganizeService:
             }
 
     def publish(self, grant, origin, revision, request_id, groups):
+        with self.lock:
+            plan = self.prepare(grant, origin, revision, request_id, groups)
+            if isinstance(plan, int):
+                return plan
+            return self.store.commit(
+                plan.scope,
+                plan.revision,
+                request_id,
+                plan.fingerprint,
+                json.dumps(plan.events),
+            )
+
+    def prepare(self, grant, origin, revision, request_id, groups):
         """Groups are [target, [[document ID, zero-based part index], ...]].
 
         None creates a cross-document event. "standalone" keeps one contiguous
@@ -222,17 +246,14 @@ class OrganizeService:
             order = {d.key: i for i, d in enumerate(auth.sources)}
             for target in targets:
                 events[target].sort(key=lambda r: (order[r[0]], r[2]))
-            # The prototype's entire index is the materialized extractive view.
-            self._render(auth, events)
+            texts = self._render(auth, events)
             if self._state(grant, origin, True)[2] != stamp:
                 raise ValueError("changed during preparation")
-            return self.store.commit(
-                auth.scope, rev, request_id, fingerprint, json.dumps(events)
-            )
+            return Plan(auth.scope, rev, fingerprint, events, texts)
 
-    def undo(self, grant, origin, revision, batch):
+    def undo(self, grant, origin, revision, batch, *, apply=None):
         with self.lock:
             auth, rev, stamp, _, _ = self._state(grant, origin, True)
             if stamp != revision or type(batch) is not int or batch != rev:
                 raise ValueError("stale undo")
-            return self.store.undo(auth.scope, rev)
+            return self.store.undo(auth.scope, rev, apply=apply)

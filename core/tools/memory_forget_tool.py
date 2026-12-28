@@ -1,7 +1,7 @@
-"""供 Agent 主动调用的长期记忆遗忘工具（管理员专用，可逆归档）。
+"""供 Agent 主动调用的长期记忆遗忘工具（管理员专用，仅归档）。
 
 决策（issue #279）：模型只能做软删除（归档），不做物理删除；归档后的记忆
-仍保留在 documents 表中，管理员可从 WebUI 记忆页把状态改回 active 恢复。
+仍保留在 documents 表中。受整理批次管理的记忆不能从 WebUI 单独恢复。
 """
 
 import asyncio
@@ -21,6 +21,7 @@ from ..astrbot_compat import (
     FunctionTool,
     ToolExecResult,
 )
+from ..managers.engine_context import replacement_changed
 from ..memory_scope import adapter_access
 from .agentic_recall_common import json_result as _json_result
 from .agentic_recall_common import resolve_tool_access
@@ -39,7 +40,7 @@ def _document_metadata(memory: dict[str, Any]) -> dict[str, Any]:
 
 @dataclass
 class MemoryForgetTool(FunctionTool[AstrAgentContext]):
-    """长期记忆遗忘工具：仅归档（软删除），可由管理员恢复。"""
+    """长期记忆遗忘工具：仅归档（软删除）。"""
 
     __pydantic_config__ = {"arbitrary_types_allowed": True}
 
@@ -53,8 +54,8 @@ class MemoryForgetTool(FunctionTool[AstrAgentContext]):
     description: str = (
         "Forget long-term memories that are wrong, outdated, or sensitive. "
         "Use ONLY memory ids returned by recall tools in this conversation; never guess ids "
-        "and never bulk-delete. The deletion is a reversible soft delete (archive): the memory "
-        "is removed from retrieval but an admin can restore it from the WebUI memory page. "
+        "and never bulk-delete. Archiving removes memories from retrieval. "
+        "An admin can restore ordinary memories from the WebUI, but not organized events. "
         "Requires admin permission."
     )
     parameters: dict[str, Any] = field(
@@ -184,12 +185,16 @@ class MemoryForgetTool(FunctionTool[AstrAgentContext]):
 
                 # 作用域校验（与检索可见性一致）：任一 id 不合法则整批拒绝，绝不部分归档
                 invalid_ids: list[int] = []
+                epoch = getattr(self.memory_engine, "organize_epoch", 0)
+                managed = False
                 for memory_id in unique_ids:
                     memory = await self.memory_engine.get_memory(memory_id)
                     if not memory:
                         invalid_ids.append(memory_id)
                         continue
                     metadata = _document_metadata(memory)
+                    if metadata.get("organize_batch"):
+                        managed = True
                     if str(metadata.get("status") or "active") != "active":
                         invalid_ids.append(memory_id)
                         continue
@@ -235,15 +240,20 @@ class MemoryForgetTool(FunctionTool[AstrAgentContext]):
 
                 if cooldown_scope is not None:
                     self.rate_limit_state[cooldown_scope] = time.time()
+                reversible = not managed and not replacement_changed(
+                    self.memory_engine, epoch
+                )
                 return _json_result(
                     {
                         "forgotten": True,
                         "memory_ids": unique_ids,
                         "archived_count": archived_count,
-                        "reversible": True,
+                        "reversible": reversible,
                         "note": (
                             "Archived (soft-deleted). An admin can restore them from the "
                             "WebUI memory page (status filter: archived -> set active)."
+                            if reversible
+                            else "Archived. Individual restoration is not guaranteed for organized memories."
                         ),
                     }
                 )

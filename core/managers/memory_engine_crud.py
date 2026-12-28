@@ -324,6 +324,8 @@ class MemoryCrudService(EngineService):
 
         # 解析 metadata（可能是JSON字符串）
         current_metadata = safe_json_dict(memory.get("metadata", {}))
+        if current_metadata.get("organize_batch"):
+            return False
 
         # 处理内容更新 (需要重建所有索引)
         if "content" in updates:
@@ -434,6 +436,15 @@ class MemoryCrudService(EngineService):
         importance: float,
     ) -> int:
         """Replace one memory and rebuild all derived data with a new ID."""
+        # A switch must not retire a source while its edit builds a new active ID.
+        async with self.organize_edit_lock:
+            return await self._replace_memory_locked(
+                memory_id, content, metadata, importance
+            )
+
+    async def _replace_memory_locked(
+        self, memory_id: int, content: str, metadata: dict[str, Any], importance: float
+    ) -> int:
         current = await self.get_memory(memory_id)
         if not current:
             raise ValueError(f"记忆不存在 (memory_id={memory_id})")
@@ -441,6 +452,8 @@ class MemoryCrudService(EngineService):
             raise ValueError("记忆内容不能为空")
 
         current_metadata = safe_json_dict(current.get("metadata"))
+        if current_metadata.get("organize_batch"):
+            raise ValueError("Undo the replacement before editing its members")
         source_messages = await self.get_memory_source(memory_id)
         replacement_metadata = current_metadata.copy()
         replacement_metadata.update(metadata or {})
@@ -536,7 +549,10 @@ class MemoryCrudService(EngineService):
         if self.index_writer is None:
             logger.error("索引写入器未初始化")
             return False
-        success = await self.index_writer.delete_memory(memory_id)
+        try:
+            success = await self.index_writer.delete_memory(memory_id)
+        finally:
+            self._invalidate_retired()
         if not success:
             return False
 
@@ -572,7 +588,6 @@ class MemoryCrudService(EngineService):
                 exc_info=True,
             )
 
-        self._invalidate_search_cache()
         return success
 
     async def mark_memories_superseded(
@@ -668,6 +683,8 @@ class MemoryCrudService(EngineService):
             return None
         metadata = metadata or {}
         current_metadata = safe_json_dict(memory.get("metadata"))
+        if current_metadata.get("organize_batch"):
+            return None
         current_content = str(memory.get("text") or "")
         merged_content = self._merge_memory_text(current_content, content or "")
         patch: dict[str, Any] = {}

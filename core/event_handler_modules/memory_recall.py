@@ -16,6 +16,7 @@ from astrbot.api.platform import MessageType
 from astrbot.api.provider import ProviderRequest
 
 from ..astrbot_compat import TextPart, get_event_turn_checkpoint
+from ..managers.engine_context import replacement_changed
 from ..memory_scope import (
     is_event_memory_allowed,
     is_suspicious_session_id,
@@ -314,6 +315,7 @@ class MemoryRecall:
                     f"[{session_id}] 开始记忆召回，查询='{query_for_search[:80]}...'"
                 )
 
+                epoch = getattr(self.memory_engine, "organize_epoch", 0)
                 with trace_request_context(
                     session_id=session_id,
                     scope=recall_session_id,
@@ -392,6 +394,10 @@ class MemoryRecall:
                         )
                         memory_str = ""
 
+                # Includes cached hits, recent fillers and previous-turn anchors.
+                # No await between this check and appending the temporary part.
+                if replacement_changed(self.memory_engine, epoch):
+                    memory_str = ""
                 if memory_str and profile_text:
                     injection_text = attach_profile_to_memory_injection(
                         memory_str, profile_text

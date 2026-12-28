@@ -20,6 +20,20 @@ export const DIAG_MESSAGES = {
     ru: "Плагин сможет читать и группировать доступные воспоминания одного личного чата (FriendMessage) и персоны, а также отменять группировку. Исходный текст сохраняется. Доступ можно отозвать в списке разрешений.",
     ja: "指定した個人チャット（FriendMessage）とペルソナの閲覧可能な記憶をバックグラウンドで読み取り、自動でグループ化または解除します。原文は保持されます。アクセス権一覧でいつでも取り消せます。"
   },
+  "diag.replace": { zh: "插件 · 替换原生记忆", en: "Plugin · Replace native memories", ru: "Плагин · Замена воспоминаний", ja: "プラグイン · 記憶の置き換え" },
+  "diag.allowReplace": { zh: "允许替换原生记忆", en: "Allow native memory replacement", ru: "Разрешить замену воспоминаний", ja: "記憶の置き換えを許可" },
+  "diag.replaceHint": {
+    zh: "插件可读取指定私聊和人格的可见记忆。替换时，LivingMemory 会生成新的原生记忆并挂起原文，可能调用已配置的嵌入服务。",
+    en: "The plugin can read eligible memories for this private chat and persona. LivingMemory creates new native memories, suspends the originals and may call the configured embedding service.",
+    ru: "Плагин сможет читать доступные воспоминания указанного личного чата и персоны. LivingMemory создаст новые воспоминания, приостановит использование исходных и может вызвать настроенный сервис эмбеддингов.",
+    ja: "指定した個人チャットとペルソナの閲覧可能な記憶をプラグインが読み取れます。LivingMemory は新たな記憶を作成し、原文の利用を停止します。設定済みの埋め込みサービスを呼び出す場合があります。"
+  },
+  "diag.replaceUndo": {
+    zh: "重载或吊销授权不会恢复原文。撤销替换需要绑定同一私聊和人格的有效替换授权。",
+    en: "Reloading or revoking access does not restore originals. Undo requires a valid replacement grant for the same private chat and persona.",
+    ru: "Перезагрузка и отзыв доступа не восстановят исходные воспоминания. Для отмены нужно действующее разрешение на замену для того же личного чата и персоны.",
+    ja: "再読み込みや権限の取り消しでは原文は復元されません。元に戻すには、同じ個人チャットとペルソナに対する有効な置き換え権限が必要です。"
+  },
   "diag.organizeRequired": {
     zh: "请填写一个私聊 UMO（如 qq:FriendMessage:12345）和一个人格 ID，不可使用通配符。",
     en: "Enter one private chat UMO (e.g. qq:FriendMessage:12345) and one persona ID without wildcards.",

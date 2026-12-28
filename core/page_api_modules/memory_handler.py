@@ -297,12 +297,14 @@ class MemoryHandler(MemoryHandlerUpdateMixin, MemoryHandlerIoMixin):
         memory = await memory_engine.get_memory_record(memory_id)
         if not memory:
             return self.utils.error("记忆不存在")
+        current_metadata = self.utils.normalize_metadata(memory.get("metadata"))
+        if current_metadata.get("organize_batch"):
+            return self.utils.error("请先撤销整理，再重新总结原文")
         source = await memory_engine.get_memory_source(memory_id)
         if len(source) < 2:
             return self.utils.error("该记忆没有可重新总结的完整原文")
 
         messages = restore_source_messages(source)
-        current_metadata = self.utils.normalize_metadata(memory.get("metadata"))
         is_group_chat = bool(messages[0].group_id if messages else False)
         try:
             content, metadata, importance = await memory_processor.process_conversation(

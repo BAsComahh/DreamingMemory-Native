@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from ..utils.json_utils import safe_json_dict
 from .graph_retriever import GraphRetriever
 from .hybrid_retriever import HybridResult, HybridRetriever
 from .recall_diagnostics import merge_route
@@ -177,9 +178,18 @@ class DualRouteRetriever:
                 if not memory:
                     continue
                 memory_content = str(memory.get("text") or memory_content)
-                raw_metadata = memory.get("metadata") or memory_metadata
-                memory_metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
+                # AstrBot can return the persisted JSON string for graph-only hits.
+                # Discarding it also discards the parent's suspension and identity.
+                raw_metadata = memory.get("metadata")
+                memory_metadata = safe_json_dict(raw_metadata)
+                if not memory_metadata and not isinstance(raw_metadata, dict):
+                    continue
 
+            if (
+                memory_metadata.get("organize_batch")
+                and memory_metadata.get("status") != "active"
+            ):
+                continue
             final_score = min(
                 1.0,
                 document_weight * doc_signal

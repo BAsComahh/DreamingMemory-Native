@@ -203,7 +203,7 @@ export class DiagnosticsPage extends DiagnosticsRenderBase {
       this.loaded.external = true;
       return;
     }
-    if (!status.enabled && !["plugin", "background", "organize"].includes(this.keyForm.mode)) this.keyForm.mode = "plugin";
+    if (!status.enabled && !["plugin", "background", "organize", "replace"].includes(this.keyForm.mode)) this.keyForm.mode = "plugin";
     const [keysData, auditData] = await Promise.all([
       this.api.get("external/keys"),
       status.enabled ? this.api.get("external/audit", { limit: 50 }) : null,
@@ -227,7 +227,8 @@ export class DiagnosticsPage extends DiagnosticsRenderBase {
     }
     const personas = this._splitList(form.personas);
     const scopes = this._splitList(form.scopes);
-    if (form.mode === "organize" && (
+    const organizer = form.mode === "organize" || form.mode === "replace";
+    if (organizer && (
       personas.length !== 1 || personas[0].includes("*") ||
       scopes.length !== 1 || !/^[^:*]+:FriendMessage:[^:*]+$/.test(scopes[0])
     )) {
@@ -248,7 +249,7 @@ export class DiagnosticsPage extends DiagnosticsRenderBase {
         name: String(form.name).trim(),
         mode: form.mode || "read",
       };
-      if (form.mode === "organize") body.scopes = ["plugin:organize"];
+      if (organizer) body.scopes = ["plugin:" + form.mode];
       if (personas.length) body.allowed_personas = personas;
       if (scopes.length) body.allowed_scopes = scopes;
       const rate = Number(form.rate);
@@ -289,7 +290,8 @@ export class DiagnosticsPage extends DiagnosticsRenderBase {
   async _confirmRevoke(key) {
     return confirmAction({
       title: window.t("diag.revokeTitle"),
-      message: window.t("diag.revokeMessage", key.name || key.id),
+      message: window.t("diag.revokeMessage", key.name || key.id) +
+        (asArray(key.scopes).includes("plugin:replace") ? " " + window.t("diag.replaceUndo") : ""),
       confirmLabel: window.t("diag.revoke"),
       destructive: true,
     });

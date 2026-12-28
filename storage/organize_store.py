@@ -69,7 +69,14 @@ class OrganizeStore:
         return prior[0]
 
     def commit(
-        self, scope: str, expected: int, request_id: str, fingerprint: str, payload: str
+        self,
+        scope: str,
+        expected: int,
+        request_id: str,
+        fingerprint: str,
+        payload: str,
+        *,
+        apply: Callable[[], None] | None = None,
     ) -> int:
         """Append a revision or return the original revision on a matching retry."""
         with self._write():
@@ -79,6 +86,8 @@ class OrganizeStore:
             revision, _ = self.load(scope)
             if revision != expected:
                 raise ValueError("Revision conflict")
+            if apply is not None:
+                apply()
             self._db.execute(
                 """INSERT INTO organize_revisions
                    (scope, revision, request_id, fingerprint, payload)
@@ -87,7 +96,9 @@ class OrganizeStore:
             )
             return revision + 1
 
-    def undo(self, scope: str, expected: int) -> int:
+    def undo(
+        self, scope: str, expected: int, *, apply: Callable[[], None] | None = None
+    ) -> int:
         """Restore the state before the latest commit. A NULL request marks undo."""
         with self._write():
             rows = self._db.execute(
@@ -101,6 +112,8 @@ class OrganizeStore:
             if revision != expected:
                 raise ValueError("Revision conflict")
             payload = rows[1][2] if len(rows) == 2 else ""
+            if apply is not None:
+                apply()
             self._db.execute(
                 """INSERT INTO organize_revisions (scope, revision, payload)
                    VALUES (?, ?, ?)""",

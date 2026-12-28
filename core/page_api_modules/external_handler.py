@@ -17,8 +17,10 @@ from typing import Any
 
 from quart import request
 
-from ...storage.external_api_store import ORGANIZE_SCOPE
+from ...storage.external_api_store import ORGANIZE_SCOPE, REPLACE_SCOPE
 from .utils import PageApiUtils
+
+_ORGANIZER_MODES = {"organize": ORGANIZE_SCOPE, "replace": REPLACE_SCOPE}
 
 
 def _request_headers() -> dict[str, str]:
@@ -147,16 +149,24 @@ class ExternalHandler:
         if not name:
             return {**self.utils.error("name 不能为空"), "code": "invalid_request"}
         mode = str(payload.get("mode") or "").strip().lower()
-        if mode in ("plugin", "background", "organize"):
+        raw_scopes = payload.get("scopes")
+        items = raw_scopes if isinstance(raw_scopes, list) else [raw_scopes]
+        requested = {str(item).strip().lower() for item in items}
+        # Never silently turn a private organizer scope into a reader or HTTP key.
+        if mode not in _ORGANIZER_MODES and requested.intersection(
+            _ORGANIZER_MODES.values()
+        ):
+            return {
+                **self.utils.error("Invalid organizer mode"),
+                "code": "invalid_request",
+            }
+        if mode in ("plugin", "background") or mode in _ORGANIZER_MODES:
             if not self.supports_plugin_grants:
                 return self.utils.error("AstrBot 4.30.4+ required")
-            normalized_scopes = [
-                ORGANIZE_SCOPE if mode == "organize" else "plugin:read"
-            ]
+            normalized_scopes = [_ORGANIZER_MODES.get(mode, "plugin:read")]
         elif not service.enabled:
             return self.utils.error("HTTP API disabled")
-        elif isinstance(payload.get("scopes"), list):
-            requested = {str(item).strip().lower() for item in payload["scopes"]}
+        elif isinstance(raw_scopes, list):
             normalized_scopes = [s for s in ("read", "write") if s in requested]
         elif mode in ("write", "write_only"):
             normalized_scopes = ["read", "write"]
@@ -170,8 +180,8 @@ class ExternalHandler:
                 "code": "invalid_request",
             }
         try:
-            if mode == "organize":
-                if payload.get("scopes", [ORGANIZE_SCOPE]) != [ORGANIZE_SCOPE]:
+            if mode in _ORGANIZER_MODES:
+                if payload.get("scopes", normalized_scopes) != normalized_scopes:
                     raise ValueError("Organizer grants cannot mix scopes")
                 personas = self._single_binding(payload.get("allowed_personas"))
                 scopes_allow = self._single_binding(payload.get("allowed_scopes"))

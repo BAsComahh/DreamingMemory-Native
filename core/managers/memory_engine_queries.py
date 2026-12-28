@@ -417,7 +417,9 @@ class MemoryQueryService(EngineService):
             ):
                 continue
             metadata = safe_json_dict(result.metadata)
-            if metadata.get("superseded_by") is not None:
+            if metadata.get("superseded_by") is not None or metadata.get(
+                "organize_batch"
+            ):
                 continue
             if _opposite_preference(content, result.content):
                 continue

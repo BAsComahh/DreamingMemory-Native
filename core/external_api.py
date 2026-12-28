@@ -31,6 +31,7 @@ from astrbot.api import logger
 
 from ..storage.external_api_store import (
     ORGANIZE_SCOPE,
+    REPLACE_SCOPE,
     ExternalApiKey,
     ExternalApiStore,
     ExternalApiStoreError,
@@ -583,9 +584,14 @@ class ExternalApiService:
         """Resolve a revocable in-process grant independent of the HTTP listener."""
         return await self._authorize_grant(grant, "plugin:read", write=False)
 
-    async def authorize_organizer(self, grant: str, *, write: bool) -> ExternalApiKey:
-        """Resolve a private organizer grant and charge the applicable buckets."""
-        return await self._authorize_grant(grant, ORGANIZE_SCOPE, write=write)
+    async def authorize_organizer(
+        self, grant: str, *, write: bool, replace: bool = False
+    ) -> ExternalApiKey:
+        """Charge a private grant for exactly one kind of organization."""
+        if not isinstance(replace, bool):
+            raise PermissionError("Invalid organizer mode")
+        scope = REPLACE_SCOPE if replace else ORGANIZE_SCOPE
+        return await self._authorize_grant(grant, scope, write=write)
 
     async def _authorize_grant(
         self, grant: str, scope: str, *, write: bool
@@ -600,7 +606,7 @@ class ExternalApiService:
         )
         if key is None or key.scopes != [scope]:
             raise PermissionError("Invalid or revoked plugin grant")
-        if scope == ORGANIZE_SCOPE and not valid_organizer_binding(
+        if scope in (ORGANIZE_SCOPE, REPLACE_SCOPE) and not valid_organizer_binding(
             key.allowed_scopes, key.allowed_personas
         ):
             raise PermissionError("Invalid organizer binding")
