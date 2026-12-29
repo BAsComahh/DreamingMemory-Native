@@ -4,7 +4,7 @@ import asyncio
 import json
 import re
 import sqlite3
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -16,6 +16,7 @@ from astrbot.api.star import ServiceUnavailableError
 
 from ..storage import organize_replacement
 from ..storage.organize_store import OrganizeStore
+from . import organize_atoms
 from .managers.agentic_recall_types import parse_source_timestamp
 from .memory_scope import (
     PLATFORM_SCOPE_PREFIX,
@@ -198,29 +199,68 @@ class PluginOrganize:
         self.recall = recall
         self._active: dict[tuple[str, str], int] = {}
 
-    async def pending(self, *, grant, origin, cursor=None, limit=20, replace=False):
-        return await self._run("pending", grant, origin, cursor, limit, replace=replace)
+    async def pending(
+        self, *, grant, origin, cursor=None, limit=20, replace=False, atom_events=False
+    ):
+        return await self._run(
+            "pending",
+            grant,
+            origin,
+            cursor,
+            limit,
+            replace=replace,
+            atom_events=atom_events,
+        )
 
     async def candidates(self, source_id, part, *, grant, origin, limit=5):
         return await self._run("candidates", grant, origin, source_id, part, limit)
 
     async def publish(
-        self, revision, request_id, groups, *, grant, origin, replace=False
+        self,
+        revision,
+        request_id,
+        groups,
+        *,
+        grant,
+        origin,
+        replace=False,
+        atom_events=False,
     ):
         return await self._run(
-            "publish", grant, origin, revision, request_id, groups, replace=replace
+            "publish",
+            grant,
+            origin,
+            revision,
+            request_id,
+            groups,
+            replace=replace,
+            atom_events=atom_events,
         )
 
-    async def undo(self, revision, batch, *, grant, origin, replace=False):
-        return await self._run("undo", grant, origin, revision, batch, replace=replace)
+    async def undo(
+        self, revision, batch, *, grant, origin, replace=False, atom_events=False
+    ):
+        return await self._run(
+            "undo",
+            grant,
+            origin,
+            revision,
+            batch,
+            replace=replace,
+            atom_events=atom_events,
+        )
 
-    async def _run(self, method, grant, origin, *args, replace=False):
+    async def _run(
+        self, method, grant, origin, *args, replace=False, atom_events=False
+    ):
         plugin = self.plugin
         if plugin._terminating or not plugin.initializer.is_initialized:
             raise ServiceUnavailableError("LivingMemory is not ready")
         api = plugin.page_api.external_handler.get_service()
         if type(replace) is not bool:
             raise ValueError("replace must be a boolean")
+        if type(atom_events) is not bool or (atom_events and not replace):
+            raise ValueError("atom_events requires explicit replacement")
         write = method in ("publish", "undo")
         key = await api.authorize_organizer(grant, write=write, replace=replace)
         event = self.recall._event(key, origin)
@@ -254,7 +294,11 @@ class PluginOrganize:
             )
             if not replace and len(rows) > 200:
                 raise ValueError("scope exceeds the organization preview limit")
-            live = await engine.agentic_service._apply_agentic_atom_policy(rows[:200])
+            live = (
+                []
+                if atom_events
+                else await engine.agentic_service._apply_agentic_atom_policy(rows[:200])
+            )
         sources = tuple(
             _source(r.doc_id, r.content, r.metadata, replace=replace)
             for r in reversed(live)
@@ -273,8 +317,21 @@ class PluginOrganize:
         bound = Access(scope, sources, automatic=True, replace=replace)
         path = Path(engine.db_path).resolve().as_uri() + "?mode=rw"
 
-        def run(plan=None, staged=None, batch=None, vectors=None, *, recheck=False):
-            with closing(sqlite3.connect(path, uri=True, timeout=1)) as db:
+        def run(
+            plan=None,
+            staged=None,
+            batch=None,
+            vectors=None,
+            *,
+            recheck=False,
+            reader=None,
+        ):
+            connection = (
+                nullcontext(reader)
+                if reader is not None
+                else closing(sqlite3.connect(path, uri=True, timeout=1))
+            )
+            with connection as db:
 
                 def check(*_):
                     row = db.execute(
@@ -290,6 +347,16 @@ class PluginOrganize:
                     ):
                         raise PermissionError("revoked organization grant")
                     return bound
+
+                if atom_events:
+                    ids = (
+                        [r.doc_id for r in reversed(rows[:200])]
+                        if engine.atom_enabled
+                        else []
+                    )
+                    return organize_atoms.execute(
+                        db, method, args, grant, key, origin, persona, ids, check
+                    )
 
                 def validate():
                     check()
@@ -336,7 +403,18 @@ class PluginOrganize:
                 return result, db.total_changes != changes
 
         if replace and write:
-            return await self._switch(method, run, event, access, live)
+            return await self._switch(method, run, event, access, live, atom_events)
+        if atom_events:
+
+            async def check_access():
+                current = await resolve_event_memory_access(
+                    plugin.config_manager, plugin.context, event
+                )
+                return not plugin._terminating and current == access
+
+            return await organize_atoms.guarded_read(
+                engine, path, lambda db: run(reader=db), check_access
+            )
         result, changed = await asyncio.to_thread(run)
         if replace:
             return result
@@ -346,7 +424,7 @@ class PluginOrganize:
             self._active.setdefault((origin, persona), key.id)
         return result
 
-    async def _switch(self, method, run, event, access, live):
+    async def _switch(self, method, run, event, access, live, atom_events=False):
         init = self.plugin.initializer
         engine, validator = init.memory_engine, init.index_validator
         origin = event.unified_msg_origin
@@ -364,7 +442,11 @@ class PluginOrganize:
             validator._maintenance_lock,
             engine.organize_edit_lock,
         ):
-            plan = (await asyncio.to_thread(run))[0] if method == "publish" else None
+            plan = (
+                (await asyncio.to_thread(run))[0]
+                if method == "publish" and not atom_events
+                else None
+            )
             if isinstance(plan, int):
                 return plan  # A matching receipt never creates a second vector.
             batch = uuid4().hex
@@ -389,8 +471,8 @@ class PluginOrganize:
                             staged[doc_id] = (text, meta)
                     for persister in init._index_persisters:
                         await persister.flush_now()
-                vectors = validator._get_vector_ids()
-                if vectors is None:
+                vectors = None if atom_events else validator._get_vector_ids()
+                if vectors is None and not atom_events:
                     raise ValueError("Cannot verify organization index")
                 await check_access()
                 # Never expose an earlier result while the SQLite worker switches rows.

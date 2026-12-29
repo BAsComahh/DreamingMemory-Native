@@ -15,6 +15,7 @@ from astrbot.api.event import AstrMessageEvent
 from astrbot.api.platform import MessageType
 from astrbot.api.provider import ProviderRequest
 
+from .. import atom_event_recall
 from ..astrbot_compat import TextPart, get_event_turn_checkpoint
 from ..managers.engine_context import replacement_changed
 from ..memory_scope import (
@@ -316,15 +317,25 @@ class MemoryRecall:
                 )
 
                 epoch = getattr(self.memory_engine, "organize_epoch", 0)
+                atom_window = None
                 with trace_request_context(
                     session_id=session_id,
                     scope=recall_session_id,
                     persona_id=recall_persona_id,
                 ) as request_trace:
                     try:
+                        atom_window = await atom_event_recall.window_for(
+                            self.memory_engine,
+                            recall_access,
+                            session_id,
+                            not is_group
+                            and str(getattr(event, "get_sender_id", lambda: None)())
+                            == session_id.split(":", 2)[-1],
+                            top_k,
+                        )
                         recalled_memories = await self.memory_engine.search_memories(
                             query=query_for_search,
-                            k=top_k,
+                            k=atom_window.candidates if atom_window else top_k,
                             session_id=recall_session_id,
                             persona_id=recall_persona_id,
                             # 频道公共记忆 + 旧格式用户作用域（解耦模式下）
@@ -339,6 +350,7 @@ class MemoryRecall:
                             exc_info=True,
                         )
                         recalled_memories = []
+                        anchor = None
                 if (
                     anchor
                     and len(recalled_memories) < top_k
@@ -359,6 +371,7 @@ class MemoryRecall:
                 )
 
                 memory_str = ""
+                memory_list = []
                 if recalled_memories:
                     logger.debug(
                         f"[{session_id}] 检索到 {len(recalled_memories)} 条记忆"
@@ -376,11 +389,43 @@ class MemoryRecall:
                         for mem in recalled_memories
                     ]
 
+                    async def project(hits):
+                        # Ordinary grouping can split a selected document into
+                        # several entries. Apply it after the atomic slot limit
+                        # and before the final access / expiry check.
+                        if self.organizer is None or is_group:
+                            return hits
+                        return await self.organizer.project(
+                            session_id, recall_access.persona_id, hits
+                        )
+
                     try:
-                        if self.organizer is not None and not is_group:
-                            memory_list = await self.organizer.project(
-                                session_id, recall_access.persona_id, memory_list
+                        if atom_window is not None:
+
+                            async def check_access():
+                                current = await resolve_event_memory_access(
+                                    self.config_manager, self.context, event
+                                )
+                                return recall_access == current and (
+                                    not atom_window.bound
+                                    or (
+                                        event.unified_msg_origin == session_id
+                                        and str(event.get_sender_id())
+                                        == session_id.split(":", 2)[-1]
+                                    )
+                                )
+
+                            memory_list = await atom_event_recall.resolve(
+                                self.memory_engine,
+                                atom_window,
+                                memory_list,
+                                query_for_search,
+                                recalled_memories,
+                                check_access,
+                                project,
                             )
+                        else:
+                            memory_list = await project(memory_list)
                         memory_str = format_memories_for_injection(
                             memory_list,
                             private_notice=self._private_memory_notice(),
@@ -418,7 +463,21 @@ class MemoryRecall:
                     req.extra_user_content_parts.append(
                         TextPart(text=injection_text).mark_as_temp()
                     )
-                    if expand and memory_str and sender and recalled_memories:
+                    if (
+                        expand
+                        and memory_str
+                        and sender
+                        and recalled_memories
+                        and (
+                            not atom_window
+                            or (
+                                memory_list
+                                and "source_ids" not in memory_list[0]
+                                and memory_list[0].get("id")
+                                == recalled_memories[0].doc_id
+                            )
+                        )
+                    ):
                         first = recalled_memories[0]
                         # Do not keep carrying a fallback across unrelated turns.
                         if "previous_turn" not in (first.score_breakdown or {}):
@@ -433,7 +492,9 @@ class MemoryRecall:
                             ):
                                 self._previous_hits.popitem(last=False)
                     self._record_injected_trace(
-                        request_trace, recalled_memories, memory_str
+                        request_trace,
+                        memory_list if atom_window else recalled_memories,
+                        memory_str,
                     )
                     logger.debug(
                         f"[{session_id}] 成功向用户消息末尾注入 "
@@ -488,6 +549,21 @@ class MemoryRecall:
         recorder = getattr(self.memory_engine, "trace_recorder", None)
         trace_id = getattr(request_trace, "trace_id", None)
         if recorder is None or not trace_id:
+            return
+        if memories and isinstance(memories[0], dict):
+            count = len(re.findall(r"^记忆 #\d+ · ", injected_text, re.M))
+            recorder.update_injected(
+                trace_id,
+                [
+                    {
+                        "doc_id": row.get("id"),
+                        "score": row["score"],
+                        "chars": len(row["content"]),
+                    }
+                    for row in memories[:count]
+                ],
+                len(injected_text),
+            )
             return
         injected = [
             {

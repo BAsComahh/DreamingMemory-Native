@@ -83,7 +83,9 @@ def _participant_identity_label(identity: Any) -> str:
     return f"{display_name}#{sender_id[-4:]}"
 
 
-def _memory_metadata_rows(metadata: dict, markers: tuple[str, ...]) -> list[str]:
+def _memory_metadata_rows(
+    metadata: dict, markers: tuple[str, ...], *, discrete_dates: bool = False
+) -> list[str]:
     """构建记忆条目的元数据描述行（Participants/Key facts/Source time）。
 
     Topics 与摘要正文重复，已折叠进条目头单行；这里只保留检索相关的
@@ -122,7 +124,8 @@ def _memory_metadata_rows(metadata: dict, markers: tuple[str, ...]) -> list[str]
 
     time_tags = metadata.get("time_tags", [])
     if time_tags and isinstance(time_tags, list):
-        tags_str = " - ".join(str(value) for value in time_tags if value)
+        separator = "、" if discrete_dates else " - "
+        tags_str = separator.join(str(value) for value in time_tags if value)
         if tags_str:
             rows.append(f"Source time: {_compact_injection_text(tags_str, markers)}")
 
@@ -187,6 +190,7 @@ def format_memories_for_injection(
     )
 
     formatted_entries = []
+    whole_entries = set()
     for idx, mem in enumerate(memories, 1):
         try:
             # 修复：memories 传入的是字典列表，不是对象
@@ -262,7 +266,10 @@ def format_memories_for_injection(
             entry_parts = [" · ".join(head_parts)]
 
             # 添加元数据信息（Participants/Key facts/Source time）
-            metadata_parts = _memory_metadata_rows(metadata, markers)
+            event_entry = isinstance(mem, dict) and bool(mem.get("source_ids"))
+            metadata_parts = _memory_metadata_rows(
+                metadata, markers, discrete_dates=event_entry
+            )
 
             # 组装元数据行
             if metadata_parts:
@@ -275,6 +282,8 @@ def format_memories_for_injection(
             )
             # 单条记忆也截断：导入的长记忆可能上千字符，避免单条挤占全部预算。
             if len(display_content) > _MAX_INJECTION_ENTRY_CHARS:
+                if event_entry:
+                    break
                 display_content = (
                     display_content[:_MAX_INJECTION_ENTRY_CHARS].rstrip() + "…"
                 )
@@ -284,6 +293,8 @@ def format_memories_for_injection(
                 entry_parts.append(private_notice)
 
             entry = "\n".join(entry_parts)
+            if event_entry:
+                whole_entries.add(len(formatted_entries))
             formatted_entries.append(entry)
 
             logger.debug(
@@ -316,11 +327,16 @@ def format_memories_for_injection(
             if remaining <= 0:
                 break
             if len(entry) > remaining:
+                # A later fact may correct an earlier one in this event.
+                if len(clipped) in whole_entries:
+                    break
                 clipped.append(entry[: max(0, remaining - 1)].rstrip() + "…")
                 used = budget
                 break
             clipped.append(entry)
             used += len(entry) + separator
+        if not clipped and 0 in whole_entries:
+            return ""
         body = "\n\n".join(clipped)
         result = f"{header}{body}{footer}"
 

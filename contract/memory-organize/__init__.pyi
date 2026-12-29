@@ -11,6 +11,7 @@ class MemoryOrganizeService(Protocol):
         cursor: list | None = None,
         limit: int = 20,
         replace: bool = False,
+        atom_events: bool = False,
     ) -> dict: ...
     async def candidates(
         self, source_id: int, part: int, *, grant: str, origin: str, limit: int = 5
@@ -24,6 +25,7 @@ class MemoryOrganizeService(Protocol):
         grant: str,
         origin: str,
         replace: bool = False,
+        atom_events: bool = False,
     ) -> int: ...
     async def undo(
         self,
@@ -33,4 +35,5 @@ class MemoryOrganizeService(Protocol):
         grant: str,
         origin: str,
         replace: bool = False,
+        atom_events: bool = False,
     ) -> int: ...
