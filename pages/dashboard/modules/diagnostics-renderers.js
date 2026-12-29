@@ -12,6 +12,37 @@ import {
   routeRows,
 } from "./diagnostics-i18n.js";
 
+export function grantModes(status) {
+  const modes = [];
+  if (status?.plugin_service === true) modes.push(
+    ["plugin", "diag.currentMessage"], ["background", "diag.background"], ["atom_events", "diag.atomEvents"]
+  );
+  if (status?.enabled) modes.push(["read", "diag.httpRead"], ["write", "diag.httpWrite"]);
+  return modes;
+}
+
+export function validAtomBinding(origins, personas) {
+  return [origins, personas].every((items) =>
+    Array.isArray(items) && items.length === 1 && typeof items[0] === "string" &&
+    items[0].length > 0 && !/[\s\p{C}*,，]/u.test(items[0])
+  ) && /^[^:]+:FriendMessage:[^:]+$/.test(origins[0]);
+}
+
+export function grantPermission(key) {
+  const scopes = asArray(key.scopes);
+  if (key.mode === "atom_events" || scopes.includes("plugin:atom-events")) {
+    return key.mode === "atom_events" && scopes.length === 1 && scopes[0] === "plugin:atom-events" &&
+      validAtomBinding(key.allowed_scopes, key.allowed_personas) ? "diag.atomEvents" : "diag.unknownGrant";
+  }
+  if (scopes.length === 1 && scopes[0] === "plugin:read") {
+    return asArray(key.allowed_scopes).length ? "diag.background" : "diag.currentMessage";
+  }
+  if (scopes.length && scopes.every((s) => s === "read" || s === "write")) {
+    return scopes.includes("write") ? "diag.httpWrite" : "diag.httpRead";
+  }
+  return "diag.unknownGrant";
+}
+
 export class DiagnosticsRenderBase {
   _empty(text) {
     return '<div class="empty-state"><i data-lucide="database" aria-hidden="true"></i><span>' +
@@ -327,30 +358,18 @@ export class DiagnosticsRenderBase {
       "</h3></div>";
     const keys = asArray(this.external.keys);
     const { mode } = this.keyForm;
-    const replace = mode === "replace";
-    const organize = mode === "organize";
-    const bound = mode === "background" || organize || replace;
-    const createLabel = replace ? "diag.allowReplace" : organize ? "diag.allowOrganize" : "diag.create";
-    const modes = [];
-    if (this.external.status?.plugin_service) modes.push(
-      ["plugin", "diag.currentMessage"], ["background", "diag.background"],
-      ["organize", "diag.organize"], ["replace", "diag.replace"]
-    );
-    if (this.external.status?.enabled) modes.push(["read", "diag.httpRead"], ["write", "diag.httpWrite"]);
+    const atomEvents = mode === "atom_events";
+    const bound = mode === "background" || atomEvents;
+    const modes = grantModes(this.external.status);
     if (!keys.length) {
       html += this._empty(window.t("diag.noKeys"));
     } else {
       for (const key of keys) {
-        const scopes = asArray(key.scopes);
         const origins = asArray(key.allowed_scopes);
         const personas = asArray(key.allowed_personas);
-        const organizer = scopes.includes("plugin:replace") ? "diag.replace" :
-          scopes.includes("plugin:organize") ? "diag.organize" : null;
-        const permission = organizer || (scopes.includes("plugin:read")
-          ? (origins.length ? "diag.background" : "diag.currentMessage")
-          : (scopes.includes("write") ? "diag.httpWrite" : "diag.httpRead"));
+        const permission = grantPermission(key);
         const limits = [key.rate_limit_per_min];
-        if (organizer || scopes.includes("write")) limits.push(key.write_limit_per_min);
+        if (permission === "diag.atomEvents" || permission === "diag.httpWrite") limits.push(key.write_limit_per_min);
         const grantScope = [...personas, ...origins].join(" · ");
         html += '<div class="diag-grant"><div><strong>' + esc(key.name) + '</strong>' +
           '<div class="diag-meta">' + esc(key.key_prefix) + '…</div></div>' +
@@ -365,8 +384,7 @@ export class DiagnosticsRenderBase {
     html += "</section>";
     html += '<section class="diag-panel"><div class="diag-panel-head"><h3>' + esc(window.t("diag.createTitle")) +
       "</h3></div>" +
-      (organize ? '<p class="diag-hint">' + esc(window.t("diag.organizeHint")) + "</p>" : "") +
-      (replace ? '<p class="diag-warning">' + esc(window.t("diag.replaceHint") + " " + window.t("diag.replaceUndo")) + "</p>" : "") +
+      (atomEvents ? '<p class="diag-warning">' + esc(window.t("diag.atomEventsHint") + " " + window.t("diag.atomEventsUndo")) + "</p>" : "") +
       '<div class="diag-form">' +
       '<label class="diag-field"><span>' + esc(window.t("diag.name")) + ' *</span>' +
       '<input class="input input-sm" id="diag-key-name" data-key-field="name" value="' + esc(this.keyForm.name) + '"></label>' +
@@ -382,11 +400,11 @@ export class DiagnosticsRenderBase {
       '" placeholder="' + esc(bound ? "qq:FriendMessage:12345" : window.t("diag.scopesPh")) + '"></label>') +
       '<label class="diag-field"><span>' + esc(window.t("diag.rateLimit")) + "</span>" +
       '<input class="input input-sm" type="number" min="0" id="diag-key-rate" data-key-field="rate" value="' + esc(this.keyForm.rate) + '"></label>' +
-      (mode !== "write" && !organize && !replace ? "" : '<label class="diag-field"><span>' + esc(window.t("diag.writeLimit")) + "</span>" +
+      (mode !== "write" && !atomEvents ? "" : '<label class="diag-field"><span>' + esc(window.t("diag.writeLimit")) + "</span>" +
       '<input class="input input-sm" type="number" min="0" id="diag-key-write" data-key-field="write" value="' + esc(this.keyForm.write) + '"></label>') +
       '<button type="button" class="btn btn-primary btn-sm" data-diag-action="key-create"' +
       (this._creatingKey ? " disabled" : "") + ">" +
-      esc(window.t(this._creatingKey ? "diag.creating" : createLabel)) + "</button></div></section>";
+      esc(window.t(this._creatingKey ? "diag.creating" : atomEvents ? "diag.allowAtomEvents" : "diag.create")) + "</button></div></section>";
     if (!this.external.status?.enabled) return html;
     html += '<section class="diag-panel"><div class="diag-panel-head"><h3>' + esc(window.t("diag.audit")) +
       "</h3><button type=\"button\" class=\"btn btn-secondary btn-sm\" data-diag-action=\"audit-refresh\">" +

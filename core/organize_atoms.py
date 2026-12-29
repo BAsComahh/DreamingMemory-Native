@@ -11,49 +11,63 @@ import sqlite3
 import time
 from contextlib import closing
 from dataclasses import dataclass
-from threading import RLock
+from hashlib import sha256
+from uuid import uuid4
 
-from ..storage.organize_replacement import document_stamp
-from ..storage.organize_store import OrganizeStore
-from .organize_service import Access, OrganizeService, Source, _digest
+from ..storage import organize_store as store
 from .utils.formatting import _MAX_INJECTION_ENTRY_CHARS, _compact_injection_text
 
 
+def _digest(value):
+    return sha256(
+        json.dumps(value, sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()
+
+
 def atom_scope(origin, persona):
-    return _digest(["atom-events-v1", origin, persona])
+    return _digest(["atom-events", origin, persona])
+
+
+def available(engine):
+    return engine.atom_enabled and engine.atom_store is not None
 
 
 def _read_snapshot(path, read):
-    # Transfer this private connection only after the worker has finished.
-    # A transaction held open across the handoff would mask other commits.
-    db = sqlite3.connect(path, uri=True, timeout=0, check_same_thread=False)
+    db = sqlite3.connect(path, uri=True, timeout=1, check_same_thread=False)
     try:
         version = db.execute("PRAGMA data_version").fetchone()[0]
+        db.execute("BEGIN")
         result, expiry = read(db)
         db.rollback()
+        db.execute("PRAGMA busy_timeout=0")
         return result, db, version, expiry
     except BaseException:
         db.close()
         raise
 
 
-async def guarded_read(engine, path, read, check_access, *, project=None):
-    result, db, version, expiry = await asyncio.to_thread(_read_snapshot, path, read)
-    with closing(db):
-        if project is not None:
-            result = await project(result)
-        # One nonblocking version probe on the original connection after the
-        # last await. No page or injection crosses a concurrent revocation.
-        if (
-            not await check_access()
-            or (
-                expiry is not None
-                and (not engine.atom_enabled or expiry <= time.time())
-            )
-            or db.execute("PRAGMA data_version").fetchone()[0] != version
-        ):
-            raise PermissionError("Atom access or snapshot changed")
-        return result
+async def guarded_read(engine, path, read, check_access):
+    """No await between the last version check and returning the selected facts.
+
+    A commit elsewhere is a reason to refresh the selected rows once, not a
+    reason to discard this conversation. Never return a changed preview.
+    """
+    first = None
+    for attempt in range(2):
+        result, db, version, expiry = await asyncio.to_thread(
+            _read_snapshot, path, read
+        )
+        with closing(db):
+            if not await check_access() or (
+                expiry is not None and (not available(engine) or expiry <= time.time())
+            ):
+                break
+            if attempt and result != first:
+                break
+            if db.execute("PRAGMA data_version").fetchone()[0] == version:
+                return result
+            first = result
+    raise PermissionError("Atom access or snapshot changed")
 
 
 def earliest(rows):
@@ -123,13 +137,17 @@ class Parent:
     metadata: dict
     facts: list[Fact]
 
-    def source(self, key):
-        parts = tuple(
-            f.content + ("\n" if i + 1 < len(self.facts) else "")
-            for i, f in enumerate(self.facts)
-        )
-        version = _digest([(f.stamp, f.expires) for f in self.facts])
-        return Source(key, version, parts)
+    @property
+    def version(self):
+        return _digest([(f.stamp, f.expires) for f in self.facts])
+
+    def item(self, key):
+        return {
+            "id": key,
+            "version": self.version,
+            "parts": [f.content for f in self.facts],
+            "time_tags": list(self.metadata.get("time_tags") or ()),
+        }
 
 
 def parents(db, ids, origin, persona):
@@ -171,7 +189,13 @@ def parents(db, ids, origin, persona):
                 invalid.add(key)
                 continue
             result[key] = Parent(uid, meta, [])
-            versions[key] = document_stamp(text, meta)
+            # Reading a document updates counters, not its identity.
+            stable = {
+                k: v
+                for k, v in meta.items()
+                if k not in ("access_count", "last_access_time", "importance")
+            }
+            versions[key] = _digest([text, stable])
         parent = result[key]
         atom = json.loads(atom_meta or "{}")
         if not (
@@ -191,47 +215,21 @@ def parents(db, ids, origin, persona):
     return {k: result[k] for k in ids if k not in invalid and k in result}
 
 
-def _install(db):
-    db.execute(
-        """CREATE TABLE IF NOT EXISTS organize_atom_refs (
-            scope TEXT NOT NULL, revision INTEGER NOT NULL,
-            parent_uid TEXT NOT NULL, atom_id INTEGER NOT NULL,
-            stamp TEXT NOT NULL, event_id TEXT NOT NULL, position INTEGER NOT NULL,
-            key_id INTEGER NOT NULL, issued REAL NOT NULL,
-            PRIMARY KEY (parent_uid, atom_id))"""
-    )
-    db.execute(
-        "CREATE INDEX IF NOT EXISTS idx_atom_refs_scope ON organize_atom_refs(scope,revision)"
-    )
-
-
-def _pending(db, ids, scope, origin, persona):
-    installed = db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='organize_atom_refs'"
-    ).fetchone()
-    if (
-        not installed
-        and db.execute(
-            "SELECT 1 FROM organize_revisions WHERE scope=? LIMIT 1", (scope,)
-        ).fetchone()
-    ):
-        raise ValueError("Missing atom reference store")
+def _pending(db, ids, scope, origin, persona, installed):
     current = parents(db, ids, origin, persona)
-    if not current:
-        return current
-    if installed:
-        uids = [p.uid for p in current.values()]
-        marks = ",".join("?" for _ in uids)
+    if installed and current:
+        uids = tuple(p.uid for p in current.values())
         taken = {
             row[0]
             for row in db.execute(
-                f"SELECT DISTINCT parent_uid FROM organize_atom_refs WHERE parent_uid IN ({marks})",
-                tuple(uids),
+                f"""SELECT parent_uid FROM organize_atom_parents
+                    WHERE parent_uid IN ({",".join("?" for _ in uids)})
+                      AND (revision IS NOT NULL OR scope!=?)""",
+                (*uids, scope),
             )
         }
         current = {k: p for k, p in current.items() if p.uid not in taken}
-    # Duplicate visible text is displayed once by recent(). No unique mapping
-    # to a source ordinal exists, so leave that whole parent with the host.
+    # Native atom recall deduplicates equal lines. They are ambiguous by ordinal.
     return {
         k: p
         for k, p in current.items()
@@ -239,92 +237,115 @@ def _pending(db, ids, scope, origin, persona):
     }
 
 
-def _insert(db, plan, current, key):
-    joined = {
-        doc
-        for refs in plan.events.values()
-        if len({r[0] for r in refs}) > 1
-        for doc, _, _ in refs
+def _page(current, revision, batch, cursor, limit):
+    if type(limit) is not int or not 1 <= limit <= 20:
+        raise ValueError("limit")
+    offset = 0
+    if cursor is not None:
+        if type(cursor) is not list or len(cursor) != 2 or cursor[0] != revision:
+            raise ValueError("restart pagination")
+        offset = cursor[1]
+        if type(offset) is not int or not 0 < offset < len(current):
+            raise ValueError("cursor")
+    page = list(current.items())[offset : offset + limit]
+    end = offset + len(page)
+    return {
+        "revision": revision,
+        "batch": batch,
+        "next": [revision, end] if end < len(current) else None,
+        "items": [parent.item(k) for k, parent in page],
     }
-    if not joined:
-        raise ValueError("No cross-document atom event")
-    _install(db)
-    rows = []
-    for event, refs in plan.events.items():
-        body = " ".join(current[k].facts[i].content for k, _, i in refs)
+
+
+def _entries(current, groups):
+    """Require a partition of each selected parent, never client-supplied text."""
+    if type(groups) is not list or not 1 <= len(groups) <= 256:
+        raise ValueError("groups")
+    order = {k: i for i, k in enumerate(current)}
+    used, joined, rows = set(), set(), []
+    for group in groups:
+        if type(group) is not list or len(group) != 2:
+            raise ValueError("group")
+        target, refs = group
+        if type(refs) is not list or not refs or len(used) + len(refs) > 256:
+            raise ValueError("references")
+        for ref in refs:
+            if (
+                type(ref) is not list
+                or len(ref) != 2
+                or any(type(n) is not int for n in ref)
+            ):
+                raise ValueError("reference")
+            key, i = ref
+            if (
+                key not in current
+                or not 0 <= i < len(current[key].facts)
+                or (key, i) in used
+            ):
+                raise ValueError("unknown or duplicate fragment")
+            used.add((key, i))
+        docs = {k for k, _ in refs}
+        if target is None and len(docs) > 1:
+            joined.update(docs)
+        elif target != "standalone" or any(
+            k != refs[0][0] or i != refs[0][1] + j for j, (k, i) in enumerate(refs)
+        ):
+            raise ValueError("expected multiple documents or one contiguous remainder")
+        ordered = sorted(refs, key=lambda ref: (order[ref[0]], ref[1]))
+        body = " ".join(current[k].facts[i].content for k, i in ordered)
         if len(_compact_injection_text(body, ())) > _MAX_INJECTION_ENTRY_CHARS:
             raise ValueError("Atom event too long")
-        for i, (doc, _, index) in enumerate(refs):
-            if doc not in joined:
-                raise ValueError("Unrelated atom source")
-            parent = current[doc]
-            fact = parent.facts[index]
-            rows.append(
-                (
-                    plan.scope,
-                    plan.revision + 1,
-                    parent.uid,
-                    fact.atom_id,
-                    fact.stamp,
-                    event,
-                    i,
-                    key.id,
-                    key.created_at,
-                )
-            )
-    db.executemany("INSERT INTO organize_atom_refs VALUES (?,?,?,?,?,?,?,?,?)", rows)
+        event = uuid4().hex
+        for pos, (key, i) in enumerate(ordered):
+            fact = current[key].facts[i]
+            rows.append((current[key].uid, fact.atom_id, fact.stamp, event, pos))
+    if (
+        len(joined) > 20
+        or joined != {k for k, _ in used}
+        or len(used) != sum(len(current[k].facts) for k in joined)
+    ):
+        raise ValueError("incomplete coverage or unrelated source")
+    return rows
 
 
-def execute(
-    db: sqlite3.Connection, method, args, grant, key, origin, persona, ids, check
-):
-    """Use the existing revision, idempotency and BEGIN IMMEDIATE protocol."""
+def execute(db, method, args, key, origin, persona, ids, check):
+    """A write re-reads the selected facts and grant under BEGIN IMMEDIATE."""
     scope = atom_scope(origin, persona)
-
-    def snapshot():
-        check()
-        return _pending(db, ids, scope, origin, persona)
-
-    def sources(rows):
-        return tuple(p.source(k) for k, p in rows.items())
-
-    def validate():
-        if sources(snapshot()) != bound.sources:
-            raise ValueError("Atom snapshot changed")
-
-    store = OrganizeStore(db, before_write=validate)
-    current = snapshot()
-    bound = Access(scope, sources(current), automatic=True, replace=True)
-    service = OrganizeService(store, lambda *_: bound, RLock())
+    check(db)
+    installed = store.installed(db.execute(store.TABLES))
+    head = db.execute(store.LATEST, (scope,)).fetchone()[0] if installed else 0
+    batch = store.active_batch(db, scope) if installed else 0
+    current = _pending(db, ids, scope, origin, persona, installed)
+    stamp = _digest([scope, head, [(k, p.version) for k, p in current.items()]])
+    expiry = earliest(current)
     if method == "pending":
-        page = service.pending(grant, origin, *args)
-        for item in page["items"]:
-            parent = current[item["id"]]
-            item["time_tags"] = list(parent.metadata.get("time_tags") or ())
-        return page, earliest(current)
+        return _page(current, stamp, batch, *args), expiry
     if method == "undo":
-
-        def unlink():
-            deleted = db.execute(
-                "DELETE FROM organize_atom_refs WHERE scope=? AND revision=?",
-                (scope, args[1]),
-            )
-            if not deleted.rowcount:
-                raise ValueError("Missing atom batch")
-
-        return service.undo(grant, origin, *args, apply=unlink), True
-    plan = service.prepare(grant, origin, *args)
-    if isinstance(plan, int):
-        return plan, False
-    # Keep no text or active links in history. Even a repaired legacy
-    # parent without atom_types must not reveal a stale summary after undo.
-    uids = sorted({current[k].uid for refs in plan.events.values() for k, _, _ in refs})
-    receipt = store.commit(
-        scope,
-        plan.revision,
-        args[1],
-        plan.fingerprint,
-        json.dumps({"parents": uids}),
-        apply=lambda: _insert(db, plan, current, key),
-    )
-    return receipt, True
+        if (
+            args[0] != stamp
+            or not batch
+            or type(args[1]) is not int
+            or args[1] != batch
+        ):
+            raise ValueError("stale undo")
+        store.undo(db, scope, batch, head + 1)
+    else:
+        revision, request_id, groups = args
+        if type(request_id) is not str or not 1 <= len(request_id) <= 128:
+            raise ValueError("request ID")
+        request_hash = _digest(request_id)
+        fingerprint = _digest([revision, groups])
+        if installed:
+            done = store.lookup(db, scope, request_hash, fingerprint)
+            if done is not None:
+                return done
+        if stamp != revision:
+            raise ValueError("stale review")
+        entries = _entries(current, groups)
+        if not installed:
+            store.install(db)
+        store.publish(db, scope, head + 1, request_hash, fingerprint, key, entries)
+        if expiry is None or expiry <= time.time():
+            raise ValueError("Atom expired during publication")
+    check(db)
+    return head + 1

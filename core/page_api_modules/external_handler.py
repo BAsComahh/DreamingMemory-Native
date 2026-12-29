@@ -17,10 +17,8 @@ from typing import Any
 
 from quart import request
 
-from ...storage.external_api_store import ORGANIZE_SCOPE, REPLACE_SCOPE
+from ...storage.external_api_store import ATOM_SCOPE
 from .utils import PageApiUtils
-
-_ORGANIZER_MODES = {"organize": ORGANIZE_SCOPE, "replace": REPLACE_SCOPE}
 
 
 def _request_headers() -> dict[str, str]:
@@ -148,41 +146,30 @@ class ExternalHandler:
         name = str(payload.get("name") or "").strip()
         if not name:
             return {**self.utils.error("name 不能为空"), "code": "invalid_request"}
-        mode = str(payload.get("mode") or "").strip().lower()
-        raw_scopes = payload.get("scopes")
-        items = raw_scopes if isinstance(raw_scopes, list) else [raw_scopes]
-        requested = {str(item).strip().lower() for item in items}
-        # Never silently turn a private organizer scope into a reader or HTTP key.
-        if mode not in _ORGANIZER_MODES and requested.intersection(
-            _ORGANIZER_MODES.values()
-        ):
-            return {
-                **self.utils.error("Invalid organizer mode"),
-                "code": "invalid_request",
-            }
-        if mode in ("plugin", "background") or mode in _ORGANIZER_MODES:
+        mode = str(payload.get("mode", "")).strip().lower()
+        normalized_scopes = []
+        if mode in ("plugin", "background", "atom_events"):
             if not self.supports_plugin_grants:
                 return self.utils.error("AstrBot 4.30.4+ required")
-            normalized_scopes = [_ORGANIZER_MODES.get(mode, "plugin:read")]
+            expected = [ATOM_SCOPE if mode == "atom_events" else "plugin:read"]
+            if payload.get("scopes", expected) == expected:
+                normalized_scopes = expected
         elif not service.enabled:
             return self.utils.error("HTTP API disabled")
-        elif isinstance(raw_scopes, list):
-            normalized_scopes = [s for s in ("read", "write") if s in requested]
-        elif mode in ("write", "write_only"):
-            normalized_scopes = ["read", "write"]
-        elif mode in ("read", ""):
-            normalized_scopes = ["read"]
-        else:
-            normalized_scopes = []
+        elif mode in ("read", "write", "write_only", ""):
+            # Never reduce mixed or unrecognized grants to HTTP permissions.
+            raw = payload.get("scopes", ["read"] if mode in ("read", "") else ["write"])
+            if isinstance(raw, list):
+                requested = {str(s).strip().lower() for s in raw}
+                if requested <= {"read", "write"}:
+                    normalized_scopes = [s for s in ("read", "write") if s in requested]
         if not normalized_scopes:
             return {
                 **self.utils.error("Invalid mode or scopes"),
                 "code": "invalid_request",
             }
         try:
-            if mode in _ORGANIZER_MODES:
-                if payload.get("scopes", normalized_scopes) != normalized_scopes:
-                    raise ValueError("Organizer grants cannot mix scopes")
+            if mode == "atom_events":
                 personas = self._single_binding(payload.get("allowed_personas"))
                 scopes_allow = self._single_binding(payload.get("allowed_scopes"))
             else:
@@ -337,9 +324,9 @@ class ExternalHandler:
     def _single_binding(value: Any) -> list[str]:
         if isinstance(value, list) and len(value) == 1:
             value = value[0]
-        if not isinstance(value, str) or not value.strip():
+        if not isinstance(value, str):
             raise ValueError("One origin and one persona are required")
-        return [value.strip()]
+        return [value]
 
     @staticmethod
     def _string_list(value: Any) -> list[str] | None:

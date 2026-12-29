@@ -22,8 +22,7 @@ from .sqlite_connection import open_connection
 API_KEY_PREFIX = "lm_"
 API_KEY_TOKEN_BYTES = 32
 API_KEY_DISPLAY_PREFIX_LENGTH = 8
-ORGANIZE_SCOPE = "plugin:organize"
-REPLACE_SCOPE = "plugin:replace"
+ATOM_SCOPE = "plugin:atom-events"
 # Idempotency records are only useful for client retry windows; keep a month.
 IDEMPOTENCY_RETENTION_SECONDS = 30 * 24 * 3600
 
@@ -58,7 +57,7 @@ def _load_list(raw: Any, *, strict: bool = False) -> list[str] | None:
         return None
     try:
         parsed = json.loads(raw)
-    except (TypeError, json.JSONDecodeError):
+    except (TypeError, ValueError):
         return None
     if not isinstance(parsed, list):
         return None
@@ -79,18 +78,12 @@ def valid_organizer_binding(
         if (
             not isinstance(value, str)
             or not value
-            or value != value.strip()
             or not value.isprintable()
-            or "," in value
-            or "*" in value
+            or any(char.isspace() or char in ",，*" for char in value)
         ):
             return False
     parts = origins[0].split(":")
-    return (
-        len(parts) == 3
-        and parts[1] == "FriendMessage"
-        and all(part and part == part.strip() for part in parts)
-    )
+    return len(parts) == 3 and parts[1] == "FriendMessage" and all(parts)
 
 
 @dataclass(slots=True)
@@ -116,13 +109,13 @@ class ExternalApiKey:
 
     @property
     def is_plugin_grant(self) -> bool:
-        return self.scopes in (["plugin:read"], [ORGANIZE_SCOPE], [REPLACE_SCOPE])
+        return self.scopes in (["plugin:read"], [ATOM_SCOPE])
 
     def can_read(self) -> bool:
-        return "read" in self.scopes and not _has_organizer_scope(self.scopes)
+        return "read" in self.scopes and _http_scopes(self.scopes)
 
     def can_write(self) -> bool:
-        return "write" in self.scopes and not _has_organizer_scope(self.scopes)
+        return "write" in self.scopes and _http_scopes(self.scopes)
 
     def to_public_dict(self) -> dict[str, Any]:
         """Serialize without the secret hash; safe for listings and commands."""
@@ -131,8 +124,7 @@ class ExternalApiKey:
             "name": self.name,
             "key_prefix": self.key_prefix,
             "scopes": list(self.scopes),
-            **({"mode": "organize"} if self.scopes == [ORGANIZE_SCOPE] else {}),
-            **({"mode": "replace"} if self.scopes == [REPLACE_SCOPE] else {}),
+            **({"mode": "atom_events"} if self.scopes == [ATOM_SCOPE] else {}),
             "allowed_personas": list(self.allowed_personas)
             if self.allowed_personas is not None
             else None,
@@ -147,13 +139,13 @@ class ExternalApiKey:
         }
 
 
-def _has_organizer_scope(scopes: list[str]) -> bool:
-    return ORGANIZE_SCOPE in scopes or REPLACE_SCOPE in scopes
+def _http_scopes(scopes: list[str]) -> bool:
+    return isinstance(scopes, list) and all(s in ("read", "write") for s in scopes)
 
 
 def _row_to_key(row: Any) -> ExternalApiKey:
-    scopes = _load_list(row["scopes"]) or []
-    organizer = _has_organizer_scope(scopes)
+    scopes = _load_list(row["scopes"], strict=True) or []
+    organizer = scopes == [ATOM_SCOPE]
     return ExternalApiKey(
         id=int(row["id"]),
         name=str(row["name"]),
@@ -211,23 +203,18 @@ class ExternalApiStore:
             raise ExternalApiStoreError("API key name must not be empty")
         # Write access always implies read access: every external action needs to
         # look memories up before it can change them.
-        if "write" in scopes:
-            scopes = [*scopes, "read"]
-        normalized_scopes = [scope for scope in ("read", "write") if scope in scopes]
-        if _has_organizer_scope(scopes):
-            if scopes not in (
-                [ORGANIZE_SCOPE],
-                [REPLACE_SCOPE],
-            ) or not valid_organizer_binding(allowed_scopes, allowed_personas):
+        if scopes == [ATOM_SCOPE]:
+            if not valid_organizer_binding(allowed_scopes, allowed_personas):
                 raise ExternalApiStoreError(
-                    "Organizer grants require an exclusive scope, one FriendMessage "
-                    "origin and one persona"
+                    "Atom event grants require one FriendMessage origin and one persona"
                 )
-            normalized_scopes = list(scopes)
+            normalized_scopes = [ATOM_SCOPE]
         elif scopes == ["plugin:read"]:
-            normalized_scopes = scopes
-        if not normalized_scopes:
-            raise ExternalApiStoreError("API key needs at least the 'read' scope")
+            normalized_scopes = ["plugin:read"]
+        elif scopes and _http_scopes(scopes):
+            normalized_scopes = ["read", "write"] if "write" in scopes else ["read"]
+        else:
+            raise ExternalApiStoreError("Invalid or mixed API key scopes")
         token = generate_api_key()
         now = time.time()
         db = await open_connection(self.db_path)
@@ -403,11 +390,10 @@ def _row_factory(cursor: Any, row: tuple) -> dict[str, Any]:
 __all__ = [
     "API_KEY_DISPLAY_PREFIX_LENGTH",
     "API_KEY_PREFIX",
+    "ATOM_SCOPE",
     "ExternalApiKey",
     "ExternalApiStore",
     "ExternalApiStoreError",
-    "ORGANIZE_SCOPE",
-    "REPLACE_SCOPE",
     "generate_api_key",
     "hash_api_key",
     "key_display_prefix",

@@ -7,8 +7,10 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+import pytest_asyncio
 
 from astrbot_plugin_livingmemory.core import atom_event_recall, organize_atoms
+from astrbot_plugin_livingmemory.storage import organize_store
 
 from astrbot_plugin_livingmemory.core.processors.memory_processor_parse import (
     build_storage_format,
@@ -16,18 +18,64 @@ from astrbot_plugin_livingmemory.core.processors.memory_processor_parse import (
 from astrbot_plugin_livingmemory.core.utils.formatting import (
     format_memories_for_injection,
 )
-from tests import test_organize_replacement as native
-from tests.test_plugin_blackbox import _Event
-from tests.test_plugin_organize import injected
+from tests import test_plugin_recall
+from tests.test_plugin_blackbox import CONFIG, _Event
 from tests.test_plugin_recall import ORIGIN, OTHER, create_grant
 
-service = native.service
-session = native.session
-graph_enabled = native.graph_enabled
+service = test_plugin_recall.service
+
 
 FIRST = "tea rehearsal starts at nine。"
 SECOND = "tea rehearsal moved to portico seven。"
 SPARE = "the rusty bicycle is with the mechanic。"
+
+
+@pytest.fixture(autouse=True)
+def graph_enabled(monkeypatch, request):
+    # Graph-only hits use AstrBot's document batch loader (serialized metadata).
+    monkeypatch.setitem(
+        CONFIG, "graph_memory", {"enabled": getattr(request, "param", True)}
+    )
+
+
+async def grant(plugin, name, mode="atom_events", persona="tea"):
+    return await create_grant(
+        plugin,
+        name=name,
+        mode=mode,
+        allowed_scopes=[ORIGIN],
+        allowed_personas=[persona],
+    )
+
+
+@pytest_asyncio.fixture
+async def session(service):
+    plugin, _ = service
+    plugin.config_manager.filtering_settings["memory_scope_mode"] = "session"
+    api = await plugin.context.service.require(
+        "lxfight/astrbot_plugin_livingmemory", "memory-organize", timeout=0
+    )
+
+    async def add(text, origin=ORIGIN, **meta):
+        return await plugin.initializer.memory_engine.add_memory(
+            text,
+            origin,
+            persona_id="tea",
+            atoms=[],
+            metadata={"source_session_id": origin, **meta},
+        )
+
+    key = await grant(plugin, "tea-events")
+    opts = dict(origin=ORIGIN, grant=key["token"])
+    return plugin, api, add, key, opts
+
+
+async def injected(plugin):
+    event = _Event(ORIGIN)
+    event.sender_id = "alice"
+    req = SimpleNamespace(prompt="what tea do I like", extra_user_content_parts=[])
+    await plugin.handle_memory_recall(event, req)
+    return "".join(part.text for part in req.extra_user_content_parts)
 
 
 async def insert(plugin, *facts, origin=ORIGIN, persona="tea", **extra):
@@ -50,7 +98,6 @@ async def pair(session):
     plugin, api, _, _, opts = session
     a = await insert(plugin, FIRST, SPARE, time_tags=["Monday"])
     b = await insert(plugin, SECOND, time_tags=["Friday"])
-    opts = opts | {"atom_events": True}
     page = await api.pending(**opts)
     plan = [[None, [[a, 0], [b, 0]]], ["standalone", [[a, 1]]]]
     return a, b, opts, (page["revision"], "first-plan", plan)
@@ -67,7 +114,7 @@ async def ownership(plugin):
 
 
 @pytest.mark.asyncio
-async def test_v2_real_atom_event_in_one_slot_and_scoped_undo(session):
+async def test_real_atom_event_in_one_slot_and_scoped_undo(session):
     plugin, api, _, _, opts = session
     a = await insert(plugin, FIRST, SPARE, time_tags=["Monday"])
     b = await insert(plugin, SECOND, time_tags=["Friday"])
@@ -76,12 +123,9 @@ async def test_v2_real_atom_event_in_one_slot_and_scoped_undo(session):
     plugin.config_manager.recall_engine["top_k"] = 1
     before = await injected(plugin)
     assert before.count("记忆 #") == 1 and (FIRST in before) != (SECOND in before)
-    old = await api.pending(**opts)
-    assert old["items"] == []
-    opts = opts | {"atom_events": True}
     pending = await api.pending(**opts)
     assert [(r["id"], r["parts"]) for r in pending["items"]] == [
-        (a, [FIRST + "\n", SPARE]),
+        (a, [FIRST, SPARE]),
         (b, [SECOND]),
     ]
     owners = await ownership(plugin)
@@ -90,7 +134,6 @@ async def test_v2_real_atom_event_in_one_slot_and_scoped_undo(session):
     batch = await api.publish(*request, **opts)
     assert await api.publish(*request, **opts) == batch
     assert await ownership(plugin) == owners
-    plugin.event_handler._memory_recall.organizer = None
     seen = await injected(plugin)
     assert seen.count("记忆 #") == 1 and FIRST in seen and SECOND in seen
     assert "Monday" in seen and "Friday" in seen and "Lee#lice" in seen
@@ -154,7 +197,7 @@ async def test_grant_revocation_does_not_resume_events_under_a_different_grant(s
     await plugin.page_api.external_handler.get_service().revoke_key(key["key"]["id"])
     with pytest.raises(PermissionError):
         await api.pending(**opts)
-    opts["grant"] = (await native.grant(plugin, "other-replacement"))["token"]
+    opts["grant"] = (await grant(plugin, "another-grant"))["token"]
     current = await api.pending(**opts)
     assert current["batch"] == batch and not current["items"]
     seen = await injected(plugin)
@@ -164,14 +207,10 @@ async def test_grant_revocation_does_not_resume_events_under_a_different_grant(s
 
 
 @pytest.mark.asyncio
-async def test_ordinary_preview_and_changed_atom_cannot_write_an_event(session):
+async def test_reader_and_changed_atom_cannot_write_an_event(session):
     plugin, api, _, _, _ = session
     a, _, opts, request = await pair(session)
-    with pytest.raises(ValueError):
-        await api.pending(**(opts | {"replace": False}))
-    with pytest.raises(ValueError):
-        await api.pending(**(opts | {"atom_events": 1}))
-    preview = await native.grant(plugin, "preview", mode="organize")
+    preview = await grant(plugin, "reader", mode="background")
     with pytest.raises(PermissionError):
         await api.publish(*request, **(opts | {"grant": preview["token"]}))
     with pytest.raises(ValueError, match="incomplete"):
@@ -221,7 +260,7 @@ async def test_standalone_can_win_and_partial_hit_never_fetches_its_sibling(
 
 @pytest.mark.asyncio
 async def test_second_batch_keeps_the_first_and_cannot_bind_its_sources(session):
-    plugin, api, _, _, _ = session
+    plugin, api, _, key, _ = session
     a, b, opts, request = await pair(session)
     assert await asyncio.gather(*(api.publish(*request, **opts) for _ in range(2))) == [
         1,
@@ -248,21 +287,33 @@ async def test_second_batch_keeps_the_first_and_cannot_bind_its_sources(session)
     assert not current["items"]
     with pytest.raises(ValueError):
         await api.undo(current["revision"], 1, **opts)
-    await api.undo(current["revision"], batch, **opts)
+    assert await api.undo(current["revision"], batch, **opts) == 3
     assert (await injected(plugin)).count("记忆 #") == 4
     assert {r["id"] for r in (await api.pending(**opts))["items"]} == {c, d}
     assert await api.publish(*request, **opts) == 1
     rows = await plugin.initializer.memory_engine.db_connection.execute_fetchall(
-        "SELECT revision, count(*) FROM organize_atom_refs GROUP BY revision"
+        "SELECT revision, count(*) FROM organize_atom_refs JOIN organize_atom_parents USING(parent_uid) GROUP BY revision"
     )
     assert [tuple(r) for r in rows] == [(1, 3)]
+    await plugin.page_api.external_handler.get_service().revoke_key(key["key"]["id"])
+    opts["grant"] = (await grant(plugin, "recovery"))["token"]
+    previous = await api.pending(**opts)
+    assert previous["batch"] == 1 and FIRST not in await injected(plugin)
+    with pytest.raises(ValueError, match="stale"):
+        await api.undo(page["revision"], 1, **opts)
+    assert await api.undo(previous["revision"], 1, **opts) == 4
+    assert await api.publish(*request, **opts) == 1
+    empty = await api.pending(**opts)
+    assert empty["batch"] == 0 and {r["id"] for r in empty["items"]} == {a, b, c, d}
+    assert FIRST in await injected(plugin)
+    assert await api.publish(empty["revision"], "fresh", request[2], **opts) == 5
 
 
 @pytest.mark.asyncio
 async def test_rollback_after_inserting_links_has_no_mixed_state(session, monkeypatch):
     plugin, api, _, _, _ = session
     _, _, opts, request = await pair(session)
-    original = organize_atoms._insert
+    original = organize_store.publish
     before = await injected(plugin)
 
     def fail(*args):
@@ -270,7 +321,7 @@ async def test_rollback_after_inserting_links_has_no_mixed_state(session, monkey
         raise sqlite3.IntegrityError("transaction fault")
 
     with monkeypatch.context() as patch:
-        patch.setattr(organize_atoms, "_insert", fail)
+        patch.setattr(organize_store, "publish", fail)
         with pytest.raises(sqlite3.IntegrityError, match="transaction fault"):
             await api.publish(*request, **opts)
     assert (await api.pending(**opts))["batch"] == 0
@@ -364,7 +415,6 @@ async def test_expiry_does_not_shift_ordinals_or_match_equal_text_elsewhere(sess
 @pytest.mark.asyncio
 async def test_parent_and_atom_owner_constraints_are_independent(session):
     plugin, api, _, _, opts = session
-    opts = opts | {"atom_events": True}
     valid = await insert(plugin, FIRST)
     await insert(
         plugin,
@@ -412,7 +462,7 @@ async def test_atom_metadata_cannot_contradict_the_private_scope(session):
                 "WHERE parent_memory_id=?",
                 (json.dumps(fields), key),
             )
-    page = await api.pending(**opts, atom_events=True)
+    page = await api.pending(**opts)
     assert [r["id"] for r in page["items"]] == [valid]
 
 
@@ -421,7 +471,6 @@ async def test_two_slots_keep_an_independent_hit_and_discrete_source_dates(
     session, monkeypatch
 ):
     plugin, api, _, key, opts = session
-    opts = opts | {"atom_events": True}
     a = await insert(plugin, FIRST, time_tags=["2026-12-02"])
     b = await insert(plugin, SECOND, time_tags=["2026-12-05"])
     third = "tea rehearsal lanterns need batteries。"
@@ -495,7 +544,6 @@ async def test_one_filler_slot_keeps_both_parts_of_its_own_correction(
     session, monkeypatch
 ):
     plugin, api, _, _, opts = session
-    opts = opts | {"atom_events": True}
     first, correction = "tea delivery was Monday。", "now moved to Tuesday。"
     a = await insert(plugin, FIRST, first, correction)
     b = await insert(plugin, SECOND)
@@ -522,73 +570,8 @@ async def test_one_filler_slot_keeps_both_parts_of_its_own_correction(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mixed", [True, False])
-async def test_another_chat_cannot_truncate_ordinary_groups_or_their_remainders(
-    session, mixed
-):
-    plugin, api, add, _, _ = session
-    plugin.config_manager.recall_engine["top_k"] = 2
-    a = await add("tea at the quay。tea cup at home。tea delivery Tuesday。")
-    b = await add("tea near the pier。")
-    ordinary = await native.grant(plugin, "ordinary", mode="organize")
-    opts = dict(origin=ORIGIN, grant=ordinary["token"])
-    page = await api.pending(**opts)
-    groups = [
-        [None, [[a, 0], [b, 0]]],
-        ["standalone", [[a, 1]]],
-        ["standalone", [[a, 2]]],
-    ]
-    await api.publish(page["revision"], "plain", groups, **opts)
-    before = await injected(plugin)
-    assert before.count("记忆 #") == 3 and "tea delivery Tuesday" in before
-    if mixed:
-        await add("tea kettle on the shelf。")
-        plugin.config_manager.recall_engine["top_k"] = 3
-        before = await injected(plugin)
-        assert before.count("记忆 #") == 4 and "tea kettle" in before
-    key = await create_grant(
-        plugin,
-        mode="replace",
-        name="other",
-        allowed_scopes=[OTHER],
-        allowed_personas=["tea"],
-    )
-    other = dict(origin=OTHER, grant=key["token"], replace=True, atom_events=True)
-    x = await insert(plugin, FIRST, origin=OTHER)
-    y = await insert(plugin, SECOND, origin=OTHER)
-    page = await api.pending(**other)
-    batch = await api.publish(
-        page["revision"], "other", [[None, [[x, 0], [y, 0]]]], **other
-    )
-    assert await injected(plugin) == before
-    await api.undo((await api.pending(**other))["revision"], batch, **other)
-    assert await injected(plugin) == before
-
-
-@pytest.mark.asyncio
-async def test_grant_is_checked_after_ordinary_projection(session, monkeypatch):
-    plugin, api, _, key, _ = session
-    _, _, opts, request = await pair(session)
-    await api.publish(*request, **opts)
-    organizer = plugin.event_handler._memory_recall.organizer
-    seen = []
-
-    async def revoke_during_projection(origin, persona, hits):
-        seen.extend(h["content"] for h in hits)
-        service = plugin.page_api.external_handler.get_service()
-        await service.revoke_key(key["key"]["id"])
-        return hits
-
-    monkeypatch.setattr(organizer, "project", revoke_during_projection)
-    text = await injected(plugin)
-    assert any(FIRST in entry and SECOND in entry for entry in seen)
-    assert not any(part in text for part in (FIRST, SECOND, SPARE))
-
-
-@pytest.mark.asyncio
 async def test_limit_is_the_injected_line_including_word_boundaries(session):
     plugin, api, _, _, opts = session
-    opts = opts | {"atom_events": True}
     a = await insert(plugin, "A" * 200)
     b = await insert(plugin, "B" * 200)
     page = await api.pending(**opts)
@@ -819,3 +802,164 @@ async def test_pending_rechecks_scope_grant_and_facts_after_read(
         release.set()
     with pytest.raises(PermissionError):
         await pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("graph_enabled", [False], indirect=True)
+async def test_no_atom_store_offers_no_plain_sources_or_schema_writes(session):
+    plugin, api, add, _, opts = session
+    engine = plugin.initializer.memory_engine
+    assert engine.atom_enabled and engine.atom_store is None
+    await add("tea from a single source")
+    page = await api.pending(**opts)
+    assert page["items"] == [] and page["batch"] == 0
+    assert "single source" in await injected(plugin)
+    assert not await engine.db_connection.execute_fetchall(organize_store.TABLES)
+
+
+@pytest.mark.asyncio
+async def test_pagination_background_grant_and_invalid_plans(session):
+    plugin, api, _, _, _ = session
+    a, b, opts, request = await pair(session)
+    with (
+        test_plugin_recall.event_context(test_plugin_recall.message()),
+        pytest.raises(PermissionError),
+    ):
+        await api.pending(**opts)
+    with pytest.raises(PermissionError):
+        await api.pending(**(opts | {"origin": OTHER}))
+    first = await api.pending(limit=1, **opts)
+    second = await api.pending(cursor=first["next"], limit=1, **opts)
+    assert [row["id"] for row in first["items"] + second["items"]] == [a, b]
+    bad = [
+        [[None, [[a, 0], [b, 0], [b, 0]]]],
+        [[None, [[a, 0], [b, 0]]], ["standalone", [[a, True]]]],
+        [["target", [[a, 0], [a, 1], [b, 0]]]],
+        [["standalone", [[a, 0], [b, 0]]]],
+    ]
+    for groups in bad:
+        with pytest.raises(ValueError):
+            await api.publish(request[0], "invalid", groups, **opts)
+    assert await api.publish(*request, **opts) == 1
+    with pytest.raises(ValueError, match="conflict"):
+        await api.publish(request[0], request[1], request[2][::-1], **opts)
+    with pytest.raises(ValueError, match="pagination"):
+        await api.pending(cursor=first["next"], **opts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["other", "hit", "reuse", "first_publish"])
+async def test_first_publication_and_deletion_during_profile_read(
+    session, monkeypatch, change
+):
+    plugin, api, add, _, _ = session
+    engine = plugin.initializer.memory_engine
+    a, _, opts, request = await pair(session)
+    unrelated = await add("tea from another chat", OTHER)
+    before = await injected(plugin)
+    assert FIRST in before and SECOND in before
+
+    async def during(*_):
+        if change == "first_publish":
+            await api.publish(*request, **opts)
+        elif change == "reuse":
+            async with engine._write_transaction() as db:
+                await db.execute(
+                    "UPDATE documents SET doc_id='new-uuid' WHERE id=?", (a,)
+                )
+        else:
+            assert await engine.delete_memory(unrelated if change == "other" else a)
+        return ""
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            plugin.event_handler._memory_recall, "_load_profile_injection_text", during
+        )
+        result = await injected(plugin)
+    assert "another chat" not in result
+    if change == "other":
+        assert before == result
+    else:
+        assert FIRST not in result
+        if change == "first_publish":
+            assert SECOND not in result and FIRST + " " + SECOND in await injected(
+                plugin
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["empty", "linked", "undone"])
+async def test_other_sessions_do_not_invalidate_a_final_read(
+    session, monkeypatch, state
+):
+    plugin, api, add, _, _ = session
+    _, _, opts, request = await pair(session)
+    if state != "empty":
+        batch = await api.publish(*request, **opts)
+        if state == "undone":
+            await api.undo((await api.pending(**opts))["revision"], batch, **opts)
+    before = await injected(plugin)
+    assert FIRST in before and SECOND in before
+    start, release = threading.Event(), threading.Event()
+    original = atom_event_recall._resolve
+
+    def paused(*args):
+        result = original(*args)
+        start.set()
+        assert release.wait(8)
+        return result
+
+    monkeypatch.setattr(atom_event_recall, "_resolve", paused)
+    task = asyncio.create_task(injected(plugin))
+    try:
+        assert await asyncio.to_thread(start.wait, 6)
+        await add("tea elsewhere", OTHER)
+    finally:
+        release.set()
+    assert await task == before
+
+
+@pytest.mark.asyncio
+async def test_termination_waits_for_sql_and_rolls_back_inflight_work(
+    session, monkeypatch
+):
+    plugin, api, _, _, _ = session
+    _, _, opts, request = await pair(session)
+    start, release = threading.Event(), threading.Event()
+    original = organize_store.publish
+
+    def pause(*args):
+        original(*args)
+        start.set()
+        assert release.wait(8)
+
+    monkeypatch.setattr(organize_store, "publish", pause)
+    task = asyncio.create_task(api.publish(*request, **opts))
+    try:
+        assert await asyncio.to_thread(start.wait, 6)
+        plugin._terminating = True
+        drain = asyncio.create_task(plugin._plugin_organize.shutdown())
+        await asyncio.sleep(0)
+        assert not drain.done()
+        with pytest.raises(test_plugin_recall.ServiceUnavailableError):
+            await api.pending(**opts)
+    finally:
+        release.set()
+    await drain
+    with pytest.raises(PermissionError):
+        await task
+    plugin._terminating = False
+    assert (await api.pending(**opts))["batch"] == 0
+
+
+@pytest.mark.asyncio
+async def test_incompatible_preview_cannot_be_used_by_the_new_service(session):
+    plugin, api, _, _, _ = session
+    _, _, opts, request = await pair(session)
+    async with plugin.initializer.memory_engine._write_transaction() as db:
+        await db.execute("CREATE TABLE organize_revisions(scope TEXT)")
+    with pytest.raises(ValueError, match="Incompatible"):
+        await api.pending(**opts)
+    with pytest.raises(ValueError, match="Incompatible"):
+        await api.publish(*request, **opts)
+    assert FIRST not in await injected(plugin)

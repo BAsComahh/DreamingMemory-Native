@@ -117,8 +117,6 @@ class MemoryStatsService(EngineService):
                     status = metadata.get("status", "active")
                     if status in status_breakdown:
                         status_breakdown[status] += 1
-                    elif metadata.get("organize_batch"):
-                        status_breakdown[status] = 1
                     else:
                         # 未知状态默认计入 active
                         status_breakdown["active"] += 1
@@ -187,7 +185,6 @@ class MemoryStatsService(EngineService):
             SELECT id, text, metadata
             FROM documents
             WHERE {ownership} AND COALESCE(json_extract(metadata, '$.status'), 'active') = 'active'
-              AND json_extract(metadata,'$.organize_batch') IS NULL
               AND CAST(COALESCE(json_extract(metadata, '$.importance'), '0.5') AS REAL) < ?
               AND CAST(COALESCE(json_extract(metadata, '$.create_time'), '0') AS REAL) < ?
             ORDER BY id

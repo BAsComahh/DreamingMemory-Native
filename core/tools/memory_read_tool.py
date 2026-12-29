@@ -19,7 +19,6 @@ from ..astrbot_compat import (
     ToolExecResult,
 )
 from ..base.config_manager import ConfigManager
-from ..managers.engine_context import replacement_changed
 from ..memory_scope import adapter_access
 from .agentic_recall_budget import (
     get_or_create_budget,
@@ -152,7 +151,6 @@ class MemoryReadTool(FunctionTool[AstrAgentContext]):
                     }
                 )
 
-            epoch = getattr(self.memory_engine, "organize_epoch", 0)
             try:
                 result, _, timed_out = await run_within_budget(
                     budget,
@@ -193,8 +191,6 @@ class MemoryReadTool(FunctionTool[AstrAgentContext]):
                     await self.memory_engine._update_access_times_internal(
                         [strengthen_id], []
                     )
-            if replacement_changed(self.memory_engine, epoch):
-                result = {"memory_id": memory_id, "status": "not_found"}
             result["remaining_budget"] = budget.to_status()
             try:
                 page = paginate_evidence(

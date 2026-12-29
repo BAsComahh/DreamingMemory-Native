@@ -18,8 +18,6 @@ from ..astrbot_compat import (
     ToolExecResult,
 )
 from ..base.config_manager import ConfigManager
-from ..managers.agentic_recall_types import AgenticRecallOutcome
-from ..managers.engine_context import replacement_changed
 from ..memory_scope import adapter_access, resolve_memory_scope
 from ..retrieval.recall_trace import trace_request_context
 from .agentic_recall_budget import (
@@ -279,7 +277,6 @@ class AgenticMemorySearchTool(FunctionTool[AstrAgentContext]):
             }
             if extra_scopes:
                 agentic_kwargs["extra_scopes"] = extra_scopes
-            epoch = getattr(self.memory_engine, "organize_epoch", 0)
             try:
                 with trace_request_context(
                     session_id=event.unified_msg_origin,
@@ -365,8 +362,6 @@ class AgenticMemorySearchTool(FunctionTool[AstrAgentContext]):
                     for memory in outcome.results:
                         evidence_by_id.setdefault(memory.doc_id, {"status": "timeout"})
 
-            if replacement_changed(self.memory_engine, epoch):
-                outcome = AgenticRecallOutcome([], "no_candidates")
             output = format_search_result(
                 outcome,
                 query=cleaned_query,

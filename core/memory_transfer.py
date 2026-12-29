@@ -355,14 +355,6 @@ def _normalize_entry(raw: Any, index: int) -> ImportEntry:
         raise ValueError("记忆项必须是对象或文本")
 
     metadata = _parse_dict(raw.get("metadata"))
-    # A portable record has neither the source links nor the undo transaction.
-    if any(
-        data.get("organize_batch")
-        or str(data.get("status", "")).lower()
-        in {"organized", "organize_staged", "organize_retired"}
-        for data in (raw, metadata)
-    ):
-        raise ValueError("整理批次成员不能单条导入，请使用完整数据库备份恢复")
     content = _first_text(raw, _CONTENT_KEYS)
     session_id = _optional_text(
         raw.get("session_id", raw.get("session", metadata.get("session_id")))

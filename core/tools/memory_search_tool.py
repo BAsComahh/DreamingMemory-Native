@@ -15,7 +15,6 @@ from ..astrbot_compat import (
     ToolExecResult,
 )
 from ..base.config_manager import ConfigManager
-from ..managers.engine_context import replacement_changed
 from ..memory_scope import adapter_access, resolve_event_memory_access
 from ..retrieval.recall_trace import trace_request_context
 from .agentic_recall_common import json_result as _json_result
@@ -136,7 +135,6 @@ class MemorySearchTool(FunctionTool[AstrAgentContext]):
                 limited_k = max(1, min(requested_k_int, max_k))
 
                 extra_scopes = access.extra_read_scopes
-                epoch = getattr(self.memory_engine, "organize_epoch", 0)
                 with trace_request_context(
                     session_id=event.unified_msg_origin,
                     scope=recall_session_id,
@@ -181,9 +179,6 @@ class MemorySearchTool(FunctionTool[AstrAgentContext]):
                             )
                     serialized_results.append(item)
 
-                # Retained sources are fetched after the engine's recall guard.
-                if replacement_changed(self.memory_engine, epoch):
-                    serialized_results = []
                 payload = {
                     "query": cleaned_query,
                     "applied_filters": {

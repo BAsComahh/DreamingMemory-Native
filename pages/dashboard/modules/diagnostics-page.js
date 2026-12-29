@@ -12,7 +12,7 @@ import {
   asArray,
   isPlainObject,
 } from "./diagnostics-i18n.js";
-import { DiagnosticsRenderBase } from "./diagnostics-renderers.js";
+import { DiagnosticsRenderBase, grantModes, grantPermission, validAtomBinding } from "./diagnostics-renderers.js";
 
 export class DiagnosticsPage extends DiagnosticsRenderBase {
   constructor(state, apiClient) {
@@ -203,7 +203,9 @@ export class DiagnosticsPage extends DiagnosticsRenderBase {
       this.loaded.external = true;
       return;
     }
-    if (!status.enabled && !["plugin", "background", "organize", "replace"].includes(this.keyForm.mode)) this.keyForm.mode = "plugin";
+    if (!grantModes(status).some(([mode]) => mode === this.keyForm.mode)) {
+      this.keyForm.mode = status.enabled ? "read" : "plugin";
+    }
     const [keysData, auditData] = await Promise.all([
       this.api.get("external/keys"),
       status.enabled ? this.api.get("external/audit", { limit: 50 }) : null,
@@ -220,23 +222,21 @@ export class DiagnosticsPage extends DiagnosticsRenderBase {
   async createKey(values = null) {
     if (this._creatingKey) return null;
     const form = values || this._readKeyForm();
-    if (!form || !String(form.name || "").trim()) {
+    const mode = form?.mode || "read";
+    if (!String(form?.name || "").trim() || !grantModes(this.external.status).some(([value]) => value === mode)) {
       this.feedback = window.t("diag.createFailed");
       this.render();
       return null;
     }
-    const personas = this._splitList(form.personas);
-    const scopes = this._splitList(form.scopes);
-    const organizer = form.mode === "organize" || form.mode === "replace";
-    if (organizer && (
-      personas.length !== 1 || personas[0].includes("*") ||
-      scopes.length !== 1 || !/^[^:*]+:FriendMessage:[^:*]+$/.test(scopes[0])
-    )) {
-      this.feedback = window.t("diag.organizeRequired");
+    const atomEvents = mode === "atom_events";
+    const personas = atomEvents ? [form.personas] : this._splitList(form.personas);
+    const scopes = atomEvents ? [form.scopes] : this._splitList(form.scopes);
+    if (atomEvents && !validAtomBinding(scopes, personas)) {
+      this.feedback = window.t("diag.atomEventsRequired");
       this.render();
       return null;
     }
-    if (form.mode === "background" && (personas.length !== 1 || scopes.length !== 1)) {
+    if (mode === "background" && (personas.length !== 1 || scopes.length !== 1)) {
       this.feedback = window.t("diag.originRequired");
       this.render();
       return null;
@@ -245,11 +245,8 @@ export class DiagnosticsPage extends DiagnosticsRenderBase {
     this._creatingKey = true;
     this.render();
     try {
-      const body = {
-        name: String(form.name).trim(),
-        mode: form.mode || "read",
-      };
-      if (organizer) body.scopes = ["plugin:" + form.mode];
+      const body = { name: String(form.name).trim(), mode };
+      if (atomEvents) body.scopes = ["plugin:atom-events"];
       if (personas.length) body.allowed_personas = personas;
       if (scopes.length) body.allowed_scopes = scopes;
       const rate = Number(form.rate);
@@ -291,7 +288,7 @@ export class DiagnosticsPage extends DiagnosticsRenderBase {
     return confirmAction({
       title: window.t("diag.revokeTitle"),
       message: window.t("diag.revokeMessage", key.name || key.id) +
-        (asArray(key.scopes).includes("plugin:replace") ? " " + window.t("diag.replaceUndo") : ""),
+        (grantPermission(key) === "diag.atomEvents" ? " " + window.t("diag.atomEventsUndo") : ""),
       confirmLabel: window.t("diag.revoke"),
       destructive: true,
     });

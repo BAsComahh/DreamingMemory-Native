@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import re
 from typing import TYPE_CHECKING, Any
@@ -94,60 +93,13 @@ def _node_archive_filter(documents_sql: str, *, indexed: bool) -> str:
 # Choose the fallback in the same statement; when the status index doesn't
 # exist a single predicate needs only one scan rather than two ranges.
 _NODE_ARCHIVE_FILTER_SQL = f"""
-    CASE WHEN EXISTS (
+    AND CASE WHEN EXISTS (
         SELECT 1 FROM sqlite_master
         WHERE type = 'index' AND tbl_name = 'documents'
           AND name = '{DOCUMENT_STATUS_INDEX_NAME}'
     ) THEN {_node_archive_filter(_NON_ACTIVE_DOCUMENTS_RANGES_SQL, indexed=True)}
     ELSE {_node_archive_filter(_NON_ACTIVE_DOCUMENTS_SQL, indexed=False)} END
 """
-
-
-def _shared_retired_node(session_id, persona_id) -> tuple[str, list[str]]:
-    # Only an ID may be reused. The shared node's display value and metadata
-    # could still come from the retired writer. Only ignore retired leaf
-    # entries. An old edge or any out-of-scope link could otherwise bridge
-    # to neighbors not justified by the live source.
-    owner, params = adapter_sql("ge.metadata")
-    parent_owner, parent_params = adapter_sql("d.metadata")
-    scope, scopes = memory_scope_sql("ge.session_id", session_id)
-    checks = [owner, parent_owner]
-    params.extend(parent_params)
-    if scope:
-        checks.extend(
-            [scope, "ge.session_id = json_extract(d.metadata,'$.session_id')"]
-        )
-        params.extend(scopes)
-    if persona_id is not None:
-        checks.extend(
-            [
-                "ge.persona_id = ?",
-                "ge.persona_id = json_extract(d.metadata,'$.persona_id')",
-            ]
-        )
-        params.append(persona_id)
-    status = "COALESCE(json_extract(d.metadata, '$.status'), 'active')"
-    return (
-        f"""
-        EXISTS (SELECT 1 FROM documents WHERE {DOCUMENT_STATUS_EXPRESSION}='organize_retired')
-        AND EXISTS (
-            SELECT 1 FROM graph_entry_nodes gen
-            CROSS JOIN graph_entries ge ON ge.id=gen.entry_id
-            LEFT JOIN documents d ON d.id=ge.source_memory_id
-            WHERE gen.node_id=graph_nodes.id
-            GROUP BY gen.node_id
-            HAVING MAX({status}='active') AND MIN(CASE
-                WHEN {status}='organize_retired'
-                    THEN ge.edge_id IS NULL AND ge.entry_type<>'edge'
-                WHEN d.id IS NOT NULL AND {status}='active' AND {" AND ".join(checks)}
-                    AND COALESCE(json_extract(d.metadata,'$.visibility'),'public')='public'
-                    AND COALESCE(json_extract(d.metadata,'$.disclosed'),1)=1
-                    AND json_extract(d.metadata,'$.superseded_by') IS NULL THEN 1
-                ELSE 0 END)
-        )
-    """,
-        params,
-    )
 
 
 class GraphStoreReadMixin:
@@ -273,31 +225,6 @@ class GraphStoreReadMixin:
         }
         peak = max(raw.values())
         return {node_id: value / peak for node_id, value in raw.items()}
-
-    async def active_vector_pairs(
-        self, pairs: set[tuple[int, int]]
-    ) -> set[tuple[int, int]]:
-        """Resolve live parent/vector bindings in the same SQLite snapshot."""
-        if not pairs:
-            return set()
-        async with self._reader.connect() as db:
-            if not await self._documents_table_exists(db):
-                return pairs  # Standalone graph without a document route.
-            ownership, adapters = adapter_sql("d.metadata")
-            # Keep the bounded JSON window outermost even without ANALYZE.
-            rows = await db.execute_fetchall(
-                f"""
-                SELECT DISTINCT ge.source_memory_id, ge.vector_doc_id
-                FROM json_each(?) candidate
-                CROSS JOIN documents d ON d.id=json_extract(candidate.value, '$[0]')
-                CROSS JOIN graph_entries ge ON ge.source_memory_id=d.id
-                    AND ge.vector_doc_id=json_extract(candidate.value, '$[1]')
-                WHERE COALESCE(json_extract(d.metadata,'$.status'),'active')='active'
-                  AND {ownership}
-                """,
-                (json.dumps(list(pairs)), *adapters),
-            )
-            return {(int(row[0]), int(row[1])) for row in rows}
 
     async def list_vector_doc_ids(self) -> list[int]:
         async with self._reader.connect() as db:
@@ -441,17 +368,10 @@ class GraphStoreReadMixin:
         return hits
 
     async def search_node_ids_by_tokens(
-        self,
-        tokens: list[str],
-        limit: int,
-        *,
-        session_id: str | None = None,
-        persona_id: str | None = None,
+        self, tokens: list[str], limit: int
     ) -> list[int]:
         """Retrieve ordered node IDs for expansion without loading display metadata."""
-        rows = await self._matching_nodes(
-            tokens, limit, ids_only=True, session_id=session_id, persona_id=persona_id
-        )
+        rows = await self._matching_nodes(tokens, limit, ids_only=True)
         return [row["id"] for row in rows]
 
     async def search_nodes_by_tokens(
@@ -472,13 +392,7 @@ class GraphStoreReadMixin:
         ]
 
     async def _matching_nodes(
-        self,
-        tokens: list[str],
-        limit: int,
-        *,
-        ids_only: bool,
-        session_id: str | None = None,
-        persona_id: str | None = None,
+        self, tokens: list[str], limit: int, *, ids_only: bool
     ) -> list[aiosqlite.Row]:
         normalized_tokens = list(
             dict.fromkeys(t for token in tokens if (t := token.strip()))
@@ -501,13 +415,11 @@ class GraphStoreReadMixin:
         rows_by_id: dict[int, aiosqlite.Row] = {}
         async with self._reader.connect() as db:
             db.row_factory = aiosqlite.Row
-            archived_filter = ""
-            if await self._documents_table_exists(db):
-                archived_filter = f"AND {_NODE_ARCHIVE_FILTER_SQL}"
-                if ids_only:
-                    shared, shared_params = _shared_retired_node(session_id, persona_id)
-                    archived_filter = f"AND ({_NODE_ARCHIVE_FILTER_SQL} OR ({shared}))"
-                    ownership_params.extend(shared_params)
+            archived_filter = (
+                _NODE_ARCHIVE_FILTER_SQL
+                if await self._documents_table_exists(db)
+                else ""
+            )
             for start in range(
                 0, len(normalized_tokens), self._NODE_TOKEN_QUERY_BATCH_SIZE
             ):

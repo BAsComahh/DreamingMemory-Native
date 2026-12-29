@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Any, Literal, cast, overload
@@ -118,49 +117,8 @@ async def retrieve_documents(
         ]
 
 
-ActiveVectorPairs = Callable[[set[tuple[int, int]]], Awaitable[set[tuple[int, int]]]]
-
-
-def _eligible_hits(raw, source_key, python_filters):
-    for hit in raw:
-        metadata = hit.data.get("metadata") or {}
-        if isinstance(metadata, str):
-            try:
-                metadata = json.loads(metadata)
-            except (ValueError, TypeError):
-                continue
-        if not isinstance(metadata, dict):
-            continue
-        if str(metadata.get("status") or "active") != "active":
-            continue
-        if not adapter_visible(metadata):
-            continue
-        if any(
-            (
-                metadata.get(key) not in scopes
-                if scopes is not None
-                else metadata.get(key) != raw_value
-            )
-            for key, scopes, raw_value in python_filters
-        ):
-            continue
-        identity = (
-            hit.data.get("id") if source_key == "id" else metadata.get(source_key)
-        )
-        if identity is not None:
-            yield identity, hit
-
-
 async def retrieve_vectors(
-    db,
-    query,
-    k,
-    filters,
-    *,
-    source_key="id",
-    prefix="",
-    origin=None,
-    active_pairs: ActiveVectorPairs | None = None,
+    db, query, k, filters, *, source_key="id", prefix="", origin=None
 ):
     """Retrieve unique active candidates without repeating the embedding request.
 
@@ -171,7 +129,6 @@ async def retrieve_vectors(
         filters: Session and persona restrictions.
         prefix: Model-specific input prefix, excluded from stored text.
         source_key: Document field used to deduplicate graph source memories.
-        active_pairs: Optional live graph binding check, before deduplication.
 
     Returns:
         Ranked vector hits. 作用域候选不超过 8192 条时用 IDSelectorBatch 一次
@@ -298,24 +255,34 @@ async def retrieve_vectors(
             )
             exhausted = not filters and len(raw) < fetch_k
 
-        candidates = _eligible_hits(raw, source_key, python_filters)
-        if active_pairs is not None:
-            # Recheck the ranked window together. Stale vectors may precede a
-            # valid vector for the same source, or occupy the entire window.
-            ranked = []
-            for identity, hit in candidates:
-                try:
-                    pair = (int(identity), int(hit.data["id"]))
-                except (KeyError, ValueError, TypeError, OverflowError):
-                    continue
-                ranked.append((pair, hit))
-            live = await active_pairs({pair for pair, _ in ranked})
-            candidates = ((pair[0], hit) for pair, hit in ranked if pair in live)
-
         results = []
         seen = set()
-        for identity, hit in candidates:
-            if identity in seen:
+        for hit in raw:
+            metadata = hit.data.get("metadata") or {}
+            if isinstance(metadata, str):
+                try:
+                    metadata = json.loads(metadata)
+                except (ValueError, TypeError):
+                    continue
+            if not isinstance(metadata, dict):
+                continue
+            if str(metadata.get("status") or "active") != "active":
+                continue
+            if not adapter_visible(metadata):
+                continue
+            if any(
+                (
+                    metadata.get(key) not in scopes
+                    if scopes is not None
+                    else metadata.get(key) != raw_value
+                )
+                for key, scopes, raw_value in python_filters
+            ):
+                continue
+            identity = (
+                hit.data.get("id") if source_key == "id" else metadata.get(source_key)
+            )
+            if identity is None or identity in seen:
                 continue
             seen.add(identity)
             results.append(hit)

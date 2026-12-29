@@ -1,122 +1,97 @@
-"""Append-only ledger for caller-supplied source-reference JSON."""
+"""Private atom links and idempotent receipts. All writes share one transaction."""
 
-from __future__ import annotations
-
-import sqlite3
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+TABLES = """SELECT name FROM sqlite_master WHERE type='table' AND name IN
+    ('organize_revisions','organize_atom_batches','organize_atom_parents','organize_atom_refs')"""
 
 
-class OrganizeStore:
-    """Use a dedicated, caller-owned SQLite connection for scoped revisions."""
+def installed(rows):
+    names = {r[0] for r in rows}
+    if "organize_revisions" in names:
+        raise ValueError("Incompatible organization preview database")
+    if names and len(names) != 3:
+        raise ValueError("Missing atom organization table")
+    return bool(names)
 
-    def __init__(
-        self,
-        connection: sqlite3.Connection,
-        before_write: Callable[[], None] | None = None,
-    ) -> None:
-        self._db = connection
-        self._before_write = before_write
-        connection.execute(
-            """CREATE TABLE IF NOT EXISTS organize_revisions (
-                scope TEXT NOT NULL,
-                revision INTEGER NOT NULL,
-                request_id TEXT,
-                fingerprint TEXT,
-                payload TEXT NOT NULL,
-                PRIMARY KEY (scope, revision),
-                UNIQUE (scope, request_id)
-            )"""
-        )
 
-    @contextmanager
-    def _write(self) -> Iterator[None]:
-        if self._db.in_transaction:
-            raise ValueError("OrganizeStore requires an idle connection")
-        self._db.execute("BEGIN IMMEDIATE")
-        try:
-            if self._before_write is not None:
-                self._before_write()
-            yield
-            self._db.execute("COMMIT")
-        except BaseException:
-            if self._db.in_transaction:
-                self._db.execute("ROLLBACK")
-            raise
+def install(db):
+    # No DDL in the default recall path or during pending(). Each statement
+    # participates in the publishing transaction (no implicit executescript commit).
+    db.execute(
+        """CREATE TABLE organize_atom_batches (
+            scope TEXT NOT NULL, revision INTEGER NOT NULL, request_hash TEXT,
+            fingerprint TEXT, key_id INTEGER, issued REAL,
+            PRIMARY KEY (scope, revision), UNIQUE (scope, request_hash))"""
+    )
+    # Keep only an indexed parent guard after undo. Even an old parent that
+    # lost its atom_types marker must never fall back to the stale summary.
+    db.execute(
+        """CREATE TABLE organize_atom_parents (
+            parent_uid TEXT PRIMARY KEY, scope TEXT NOT NULL, revision INTEGER)"""
+    )
+    db.execute(
+        "CREATE INDEX idx_atom_parent_batch ON organize_atom_parents(scope,revision)"
+    )
+    db.execute(
+        """CREATE TABLE organize_atom_refs (
+            parent_uid TEXT NOT NULL, atom_id INTEGER NOT NULL, stamp TEXT NOT NULL,
+            event_id TEXT NOT NULL, position INTEGER NOT NULL,
+            PRIMARY KEY (parent_uid, atom_id))"""
+    )
 
-    def load(self, scope: str) -> tuple[int, str]:
-        """Return the latest revision and payload, or the empty initial state."""
-        row = self._db.execute(
-            """SELECT revision, payload FROM organize_revisions
-               WHERE scope = ? ORDER BY revision DESC LIMIT 1""",
-            (scope,),
-        ).fetchone()
-        return (row[0], row[1]) if row else (0, "")
 
-    def lookup(self, scope: str, request_id: str, fingerprint: str) -> int | None:
-        """Return the original revision for a matching request, if recorded."""
-        if request_id is None:
-            raise ValueError("A request ID is required")
-        prior = self._db.execute(
-            """SELECT revision, fingerprint FROM organize_revisions
-               WHERE scope = ? AND request_id = ?""",
-            (scope, request_id),
-        ).fetchone()
-        if prior is None:
-            return None
-        if prior[1] != fingerprint:
-            raise ValueError("Request fingerprint conflict")
-        return prior[0]
+LATEST = "SELECT COALESCE(MAX(revision),0) FROM organize_atom_batches WHERE scope=?"
 
-    def commit(
-        self,
-        scope: str,
-        expected: int,
-        request_id: str,
-        fingerprint: str,
-        payload: str,
-        *,
-        apply: Callable[[], None] | None = None,
-    ) -> int:
-        """Append a revision or return the original revision on a matching retry."""
-        with self._write():
-            prior = self.lookup(scope, request_id, fingerprint)
-            if prior is not None:
-                return prior
-            revision, _ = self.load(scope)
-            if revision != expected:
-                raise ValueError("Revision conflict")
-            if apply is not None:
-                apply()
-            self._db.execute(
-                """INSERT INTO organize_revisions
-                   (scope, revision, request_id, fingerprint, payload)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (scope, revision + 1, request_id, fingerprint, payload),
-            )
-            return revision + 1
 
-    def undo(
-        self, scope: str, expected: int, *, apply: Callable[[], None] | None = None
-    ) -> int:
-        """Restore the state before the latest commit. A NULL request marks undo."""
-        with self._write():
-            rows = self._db.execute(
-                """SELECT revision, request_id, payload FROM organize_revisions
-                   WHERE scope = ? ORDER BY revision DESC LIMIT 2""",
-                (scope,),
-            ).fetchall()
-            if not rows or rows[0][1] is None:
-                raise ValueError("Nothing to undo")
-            revision = rows[0][0]
-            if revision != expected:
-                raise ValueError("Revision conflict")
-            payload = rows[1][2] if len(rows) == 2 else ""
-            if apply is not None:
-                apply()
-            self._db.execute(
-                """INSERT INTO organize_revisions (scope, revision, payload)
-                   VALUES (?, ?, ?)""",
-                (scope, revision + 1, payload),
-            )
-            return revision + 1
+def active_batch(db, scope):
+    # Receipts keep increasing on undo. Only bound parents identify a batch
+    # that can still be undone, including after revocation or expiry.
+    return db.execute(
+        "SELECT COALESCE(MAX(revision),0) FROM organize_atom_parents WHERE scope=?",
+        (scope,),
+    ).fetchone()[0]
+
+
+def lookup(db, scope, request_hash, fingerprint):
+    prior = db.execute(
+        "SELECT revision,fingerprint FROM organize_atom_batches WHERE scope=? AND request_hash=?",
+        (scope, request_hash),
+    ).fetchone()
+    if prior and prior[1] != fingerprint:
+        raise ValueError("Request fingerprint conflict")
+    return prior[0] if prior else None
+
+
+def publish(db, scope, revision, request_hash, fingerprint, key, entries):
+    db.execute(
+        "INSERT INTO organize_atom_batches VALUES (?,?,?,?,?,?)",
+        (scope, revision, request_hash, fingerprint, key.id, key.created_at),
+    )
+    uids = {row[0] for row in entries}
+    linked = db.executemany(
+        """INSERT INTO organize_atom_parents VALUES (?,?,?)
+           ON CONFLICT(parent_uid) DO UPDATE SET revision=excluded.revision
+           WHERE revision IS NULL AND scope=excluded.scope""",
+        [(uid, scope, revision) for uid in uids],
+    )
+    if linked.rowcount != len(uids):
+        raise ValueError("Atom parent already bound")
+    db.executemany("INSERT INTO organize_atom_refs VALUES (?,?,?,?,?)", entries)
+
+
+def undo(db, scope, batch, next_revision):
+    args = (scope, batch)
+    removed = db.execute(
+        """DELETE FROM organize_atom_refs WHERE parent_uid IN
+           (SELECT parent_uid FROM organize_atom_parents WHERE scope=? AND revision=?)""",
+        args,
+    )
+    if not removed.rowcount:
+        raise ValueError("Nothing to undo")
+    db.execute(
+        "UPDATE organize_atom_parents SET revision=NULL WHERE scope=? AND revision=?",
+        args,
+    )
+    db.execute(
+        "INSERT INTO organize_atom_batches (scope,revision) VALUES (?,?)",
+        (scope, next_revision),
+    )

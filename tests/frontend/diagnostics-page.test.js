@@ -144,6 +144,7 @@ function setup(options = {}) {
         };
       }
       if (path === "external/keys") {
+        if (options.keys) return { keys: options.keys, total: options.keys.length };
         if (options.emptyKeys) return { keys: [], total: 0 };
         return {
           keys: [
@@ -214,7 +215,7 @@ function setup(options = {}) {
     baseURI: "http://host/api/page/",
   };
   const page = new DiagnosticsPage({}, api);
-  return { page, root, calls, registered };
+  return { page, root, calls, registered, elements };
 }
 
 function teardown() {
@@ -344,69 +345,74 @@ test("plugin grants work without the HTTP listener and bind a single background 
   }
 });
 
-test("organizing requires a separate revocable grant for one private chat and persona", async () => {
-  const { page, root, calls } = setup({ externalDisabled: true, pluginService: true });
+test("atom events are opt-in and revocable for one private chat without HTTP", async () => {
+  const keys = [];
+  const { page, root, calls, elements } = setup({ externalDisabled: true, pluginService: true, keys });
   try {
     await page.activateTab("external");
     assert.equal(page.keyForm.mode, "plugin");
-    assert.doesNotMatch(root.innerHTML, /diag\.allowOrganize/);
-    page._onChange({ target: { dataset: { keyField: "mode" }, value: "organize" } });
-    assert.match(root.innerHTML, /diag\.organizeHint/);
-    assert.match(root.innerHTML, /diag\.allowOrganize/);
-    const form = { name: "sort", mode: "organize", scopes: "host:FriendMessage:alice", personas: "tea" };
-    for (const invalid of [
-      { scopes: "host:GroupMessage:alice" }, { scopes: "host:FriendMessage:*" },
-      { scopes: form.scopes + "," + form.scopes }, { personas: "" }, { personas: "tea,coffee" }, { personas: "*" },
+    assert.doesNotMatch(root.innerHTML, /value="(?:organize|replace)"|diag\.allowAtomEvents/);
+    page._onChange({ target: { dataset: { keyField: "mode" }, value: "atom_events" } });
+    assert.match(root.innerHTML, /value="atom_events" selected/);
+    assert.match(root.innerHTML, /diag\.atomEventsHint.*diag\.atomEventsUndo/);
+    assert.match(root.innerHTML, /diag\.boundPersona.*diag\.boundOrigin.*diag-key-write.*diag\.allowAtomEvents/);
+
+    const form = { name: "trip", mode: "atom_events", personas: "tea", scopes: "host:FriendMessage:alice", write: "2" };
+    for (const bad of [
+      { mode: "organize" }, { mode: "replace" }, { scopes: "host:GroupMessage:alice" },
+      { scopes: "host:FriendMessage:alice:room" }, { scopes: "host:FriendMessage:*" },
+      { scopes: form.scopes + "," + form.scopes }, { scopes: form.scopes + "，" },
+      { personas: "" }, { personas: "tea coffee" }, { personas: "tea,coffee" },
+      { personas: "*" }, { personas: "tea\u0000" },
     ]) {
-      assert.equal(await page.createKey({ ...form, ...invalid }), null);
+      assert.equal(await page.createKey({ ...form, ...bad }), null);
     }
     assert.ok(!calls.some((c) => c.method === "POST"));
-    await page.createKey(form);
+    for (const [field, value] of Object.entries(form)) elements["diag-key-" + field] = { value };
+    await page.createKey();
     const create = calls.find((c) => c.method === "POST" && c.path === "external/keys");
     assert.deepEqual(create.body, {
-      name: "sort", mode: "organize", scopes: ["plugin:organize"],
-      allowed_scopes: [form.scopes], allowed_personas: ["tea"],
+      name: "trip", mode: "atom_events", scopes: ["plugin:atom-events"],
+      allowed_scopes: [form.scopes], allowed_personas: ["tea"], write_limit_per_min: 2,
     });
     assert.equal(page.keyForm.mode, "plugin");
-    const key = { ...create.body, id: "k2" };
-    page.external.keys = [key];
-    page.render();
-    assert.match(root.innerHTML, /diag\.organize<div class="diag-meta">tea · host:FriendMessage:alice/);
-    assert.match(root.innerHTML, /data-diag-action="key-revoke" data-key-id="k2"/);
-    page._confirmRevoke = async () => true;
-    await page.revokeKey(key);
-    assert.deepEqual(calls.find((c) => c.path === "external/keys/revoke").body, { id: "k2" });
+    keys.push({ ...create.body, id: 42, rate_limit_per_min: 60 });
+    await page.refreshActive();
+    assert.match(root.innerHTML, /diag\.atomEvents<div class="diag-meta">tea · host:FriendMessage:alice/);
+    assert.match(root.innerHTML, /diag\.rateLimit 60\/2/);
+    assert.match(root.innerHTML, /data-diag-action="key-revoke" data-key-id="42"/);
+    for (const suffix of ["", "-title", "-message", "-confirm"]) elements["action-dialog" + suffix] = new FakeElement();
+    const dialog = elements["action-dialog"];
+    dialog.showModal = () => {
+      dialog.returnValue = "confirm";
+      dialog._listeners.close[0]();
+    };
+    await page.revokeKey(keys[0]);
+    assert.match(elements["action-dialog-message"].textContent, /diag\.atomEventsUndo/);
+    assert.deepEqual(calls.find((c) => c.path === "external/keys/revoke").body, { id: 42 });
+    assert.ok(!calls.some((c) => c.path === "external/audit"));
   } finally {
     teardown();
   }
 });
 
-test("replacement explicitly warns about native writes and has its own permission", async () => {
-  const { page, root, calls } = setup({ externalDisabled: true, pluginService: true });
+test("legacy or malformed grants never appear as atom events and HTTP cannot enable them", async () => {
+  const grant = { mode: "atom_events", scopes: ["plugin:atom-events"], allowed_personas: ["p"], allowed_scopes: ["host:FriendMessage:alice"] };
+  const keys = [
+    { mode: "replace", scopes: ["plugin:replace"] }, { mode: "organize", scopes: ["plugin:organize"] },
+    { mode: undefined }, { mode: "replace" }, { scopes: ["plugin:atom-events", "read"] },
+    { scopes: ["plugin:atom-events", "plugin:atom-events"] }, { allowed_personas: ["*"] },
+    { allowed_personas: ["p", "q"] }, { allowed_personas: [123] }, { allowed_scopes: "host:FriendMessage:alice" },
+    { allowed_scopes: ["host:GroupMessage:alice"] }, { allowed_scopes: ["host:FriendMessage:"] },
+  ].map((bad, id) => ({ ...grant, id, ...bad }));
+  const { page, root, calls } = setup({ keys });
   try {
     await page.activateTab("external");
-    assert.doesNotMatch(root.innerHTML, /diag\.allowReplace/);
-    page._onChange({ target: { dataset: { keyField: "mode" }, value: "replace" } });
-    assert.match(root.innerHTML, /diag\.replaceHint.*diag\.replaceUndo/);
-    assert.match(root.innerHTML, /diag-key-write/);
-    assert.match(root.innerHTML, /diag\.allowReplace/);
-    assert.doesNotMatch(root.innerHTML, /diag\.organizeHint|diag\.allowOrganize/);
-    const form = { name: "native", mode: "replace", scopes: "host:FriendMessage:alice", personas: "tea", write: "2" };
-    assert.equal(await page.createKey({ ...form, scopes: "host:GroupMessage:alice" }), null);
-    assert.equal(await page.createKey({ ...form, personas: "tea,coffee" }), null);
+    assert.doesNotMatch(root.innerHTML, /diag\.atomEvents|value="atom_events"/);
+    assert.equal(root.innerHTML.match(/diag\.unknownGrant/g)?.length, keys.length);
+    assert.equal(root.innerHTML.match(/data-diag-action="key-revoke"/g)?.length, keys.length);
+    assert.equal(await page.createKey({ name: "trip", mode: "atom_events", personas: "p", scopes: "host:FriendMessage:alice" }), null);
     assert.ok(!calls.some((c) => c.method === "POST"));
-    await page.createKey(form);
-    const create = calls.find((c) => c.method === "POST" && c.path === "external/keys");
-    assert.deepEqual(create.body, {
-      name: "native", mode: "replace", scopes: ["plugin:replace"],
-      allowed_scopes: [form.scopes], allowed_personas: ["tea"], write_limit_per_min: 2,
-    });
-    assert.equal(page.keyForm.mode, "plugin");
-    page.external.keys = [{ ...create.body, id: "k3", rate_limit_per_min: 60 }];
-    page.render();
-    assert.match(root.innerHTML, /diag\.replace<div class="diag-meta">tea · host:FriendMessage:alice/);
-    assert.match(root.innerHTML, /diag\.rateLimit 60\/2/);
-    assert.match(root.innerHTML, /data-diag-action="key-revoke" data-key-id="k3"/);
   } finally {
     teardown();
   }

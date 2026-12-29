@@ -14,7 +14,6 @@ import aiosqlite
 
 from astrbot.api import logger
 
-from ...storage.organize_replacement import sync_retired_indexes
 from ...storage.sqlite_connection import SQLiteReader, open_connection
 from ..memory_scope import adapter_sql, memory_scope_sql, plugin_origin_sql
 from ..processors.text_processor import TextProcessor
@@ -123,7 +122,6 @@ class BM25Retriever:
                     tokenize='unicode61'
                 )
             """)
-            await sync_retired_indexes(db, graph=False)
             await db.commit()
 
     async def _warn_if_legacy_documents_fts_exists(self, db: aiosqlite.Connection):
@@ -326,7 +324,7 @@ class BM25Retriever:
         Args:
             doc_id: 文档ID
             content: 新内容
-            metadata: 整理成员的元数据，用于在删除回滚时复核当前状态
+            metadata: 新元数据（当前仅用于日志）
 
         Returns:
             bool: 是否成功更新
@@ -342,15 +340,11 @@ class BM25Retriever:
                     f"DELETE FROM {self.fts_table} WHERE doc_id = ?", (doc_id,)
                 )
 
-                # A failed vector delete may roll back from a pre-undo snapshot.
-                # Check the live managed row in the same transaction as the delete.
-                sql = f"INSERT INTO {self.fts_table}(doc_id, content) SELECT ?, ?"
-                params = [doc_id, processed_content]
-                if metadata and metadata.get("organize_batch"):
-                    sql += """ WHERE EXISTS (SELECT 1 FROM documents WHERE id=?
-                               AND json_extract(metadata,'$.status') IS NOT 'organize_retired')"""
-                    params.append(doc_id)
-                await db.execute(sql, params)
+                # 插入新索引
+                await db.execute(
+                    f"INSERT INTO {self.fts_table}(doc_id, content) VALUES (?, ?)",
+                    (doc_id, processed_content),
+                )
 
                 await db.commit()
                 logger.debug(f"[BM25] 成功更新文档索引 doc_id={doc_id}")

@@ -337,14 +337,14 @@ async def test_atom_route_recovers_a_live_fact_when_document_routes_miss(
 
 
 @pytest.mark.asyncio
-async def test_graph_only_results_use_one_batch_document_read():
+@pytest.mark.parametrize("meta", [{"status": "active"}, '{"status":"active"}'])
+async def test_graph_only_results_use_one_batch_document_read(meta):
     from astrbot_plugin_livingmemory.core.retrieval.graph_retriever import GraphResult
 
     graph_results = [GraphResult(i, 0.8, 0.1, 0.8, None, "fact", {}) for i in (1, 2, 3)]
     batch_loader = AsyncMock(
         return_value=[
-            {"id": i, "text": f"full {i}", "metadata": {"status": "active"}}
-            for i in (1, 2, 3)
+            {"id": i, "text": f"full {i}", "metadata": meta} for i in (1, 2, 3)
         ]
     )
     single_loader = AsyncMock(
@@ -358,5 +358,6 @@ async def test_graph_only_results_use_one_batch_document_read():
     )
     results = await dual.search("query")
     assert {result.content for result in results} == {"full 1", "full 2", "full 3"}
+    assert all(result.metadata == {"status": "active"} for result in results)
     batch_loader.assert_awaited_once()
     single_loader.assert_not_awaited()

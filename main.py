@@ -245,7 +245,6 @@ class LivingMemoryPlugin(Star):
                     conversation_manager=self.initializer.conversation_manager,  # type: ignore[arg-type]
                     consolidation_manager=self.initializer.consolidation_manager,
                 )
-                self.event_handler._memory_recall.organizer = self._plugin_organize
                 await self.event_handler.sync_idle_summary()
 
             # 创建命令处理器（幂等）
@@ -746,6 +745,8 @@ class LivingMemoryPlugin(Star):
         if get_active_plugin() is self:
             set_active_plugin(None)
 
+        if self._plugin_organize is not None:
+            await self._plugin_organize.shutdown()
         if self._plugin_recall is not None:
             await self._plugin_recall.shutdown()
 

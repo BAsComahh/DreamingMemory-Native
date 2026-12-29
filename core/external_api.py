@@ -30,8 +30,7 @@ from typing import Any
 from astrbot.api import logger
 
 from ..storage.external_api_store import (
-    ORGANIZE_SCOPE,
-    REPLACE_SCOPE,
+    ATOM_SCOPE,
     ExternalApiKey,
     ExternalApiStore,
     ExternalApiStoreError,
@@ -204,9 +203,12 @@ class ExternalRateLimiter:
             ``(allowed, retry_after_seconds)``; ``retry_after`` is set on denial.
         """
         now = self._clock()
-        denied = self._consume(key, "request", key.rate_limit_per_min, now)
-        if denied is not None:
-            return False, max(1, math.ceil(denied))
+        # Atom grants have independent read and write budgets. HTTP writes
+        # continue to count against both the overall and the write limit.
+        if not write or key.scopes != [ATOM_SCOPE]:
+            denied = self._consume(key, "request", key.rate_limit_per_min, now)
+            if denied is not None:
+                return False, max(1, math.ceil(denied))
         if write:
             denied = self._consume(key, "write", key.write_limit_per_min, now)
             if denied is not None:
@@ -584,14 +586,11 @@ class ExternalApiService:
         """Resolve a revocable in-process grant independent of the HTTP listener."""
         return await self._authorize_grant(grant, "plugin:read", write=False)
 
-    async def authorize_organizer(
-        self, grant: str, *, write: bool, replace: bool = False
-    ) -> ExternalApiKey:
-        """Charge a private grant for exactly one kind of organization."""
-        if not isinstance(replace, bool):
-            raise PermissionError("Invalid organizer mode")
-        scope = REPLACE_SCOPE if replace else ORGANIZE_SCOPE
-        return await self._authorize_grant(grant, scope, write=write)
+    async def authorize_organizer(self, grant: str, *, write: bool) -> ExternalApiKey:
+        """Authorize one atom-event operation in the bound private chat."""
+        if not isinstance(write, bool):
+            raise PermissionError("Invalid organizer operation")
+        return await self._authorize_grant(grant, ATOM_SCOPE, write=write)
 
     async def _authorize_grant(
         self, grant: str, scope: str, *, write: bool
@@ -606,7 +605,7 @@ class ExternalApiService:
         )
         if key is None or key.scopes != [scope]:
             raise PermissionError("Invalid or revoked plugin grant")
-        if scope in (ORGANIZE_SCOPE, REPLACE_SCOPE) and not valid_organizer_binding(
+        if scope == ATOM_SCOPE and not valid_organizer_binding(
             key.allowed_scopes, key.allowed_personas
         ):
             raise PermissionError("Invalid organizer binding")

@@ -345,57 +345,6 @@ test("offline list details preserve an explicitly scaled importance of one", asy
   assert.match(el("peek-body").innerHTML, /detail.importance: 1\.0\/10/);
 });
 
-test("organized memories show their own inactive state and allow only archive or delete", async t => {
-  const el = environment(t);
-  const state = memoryState();
-  const posts = [];
-  const panel = new PeekPanel(state, { post: async (...args) => posts.push(args) });
-  const body = el("peek-body");
-  for (const status of ["organized", "organize_staged", "organize_retired", "active"]) {
-    const detail = { memory_id: 7, status, metadata: status === "active" ? { organize_batch: 1 } : {}, source_messages: [{}, {}] };
-    panel.renderDetailView(detail);
-    if (status !== "active") {
-      assert.match(body.innerHTML, /status-pill archived/);
-      assert.doesNotMatch(body.innerHTML, /status-pill active/);
-      assert.ok(body.innerHTML.includes("status." + status));
-    }
-    assert.match(body.innerHTML, /detail\.organizeManaged/);
-    assert.match(body.innerHTML, /peek-archive-btn/);
-    assert.match(body.innerHTML, /peek-delete-btn/);
-    assert.doesNotMatch(body.innerHTML, /peek-edit-btn|peek-resummarize-btn/);
-    panel.renderEditView(detail);
-    assert.doesNotMatch(body.innerHTML, /edit-status|edit-content-area/);
-  }
-  panel.showConfirmDialog = async () => false;
-  await el("peek-archive-btn").events.click();
-  assert.deepEqual(posts, []);
-  panel.showConfirmDialog = async () => true;
-  const post = panel.api.post;
-  panel.api.post = async () => { body.innerHTML = ""; throw new Error("archive failed"); };
-  await el("peek-archive-btn").events.click();
-  assert.match(body.innerHTML, /peek-archive-btn/);
-  panel.api.post = post;
-  await el("peek-archive-btn").events.click();
-  assert.deepEqual(posts, [["memories/update", { memory_id: 7, field: "status", value: "archived" }, { retries: 0 }]]);
-});
-
-test("batch status cannot reactivate a suspended source or set an internal state", async t => {
-  const el = environment(t);
-  const state = memoryState();
-  state.memory.items.push({ memory_id: 7, status: "organized" });
-  state.memory.selectedIds.add(7);
-  const panel = new PeekPanel(state, {});
-  const pending = panel.showBatchEditDialog(1);
-  el("batch-edit-field").value = "status";
-  el("batch-edit-field").events.change();
-  const html = el("batch-edit-value-wrap").innerHTML;
-  assert.doesNotMatch(html, /value="active"|value="organize/);
-  assert.match(html, /value="archived"/);
-  assert.match(html, /value="deleted"/);
-  el("batch-edit-cancel-btn").events.click();
-  assert.equal(await pending, null);
-});
-
 test("editing content submits the displayed low importance without amplifying it", async t => {
   const el = environment(t);
   const state = {};

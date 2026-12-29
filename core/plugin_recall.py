@@ -9,7 +9,6 @@ from astrbot.api.star import ServiceUnavailableError
 
 from ..service_protocol import MemoryHit
 from .astrbot_compat import active_message, is_synthetic_wakeup_event
-from .managers.engine_context import replacement_changed
 from .memory_scope import (
     PLATFORM_SCOPE_PREFIX,
     adapter_access,
@@ -45,18 +44,6 @@ class PluginRecall:
             raise ValueError("A non-empty query is required")
         return await self._read(query.strip(), grant, origin, limit)
 
-    async def resolve(
-        self, ids: list[int], *, grant: str, origin: str | None = None
-    ) -> list[MemoryHit]:
-        if type(ids) is not list or not 1 <= len(ids) <= 20:
-            raise ValueError("ids must be a list of 1 to 20 IDs")
-        requested = tuple(ids)
-        if any(type(i) is not int or not 1 <= i < 2**63 for i in requested):
-            raise ValueError("Each ID must be a positive SQLite integer")
-        if len(set(requested)) != len(requested):
-            raise ValueError("IDs must be unique")
-        return await self._read(None, grant, origin, len(requested), ids=requested)
-
     def _event(self, key, origin):
         event = active_message()
         if event is not None:
@@ -81,7 +68,7 @@ class PluginRecall:
             else "",
         )
 
-    async def _read(self, query, grant, origin, limit, *, ids=None):
+    async def _read(self, query, grant, origin, limit):
         if type(limit) is not int or not 1 <= limit <= 20:
             raise ValueError("limit must be an integer from 1 to 20")
         if not isinstance(grant, str) or not grant:
@@ -89,15 +76,10 @@ class PluginRecall:
         plugin = self.plugin
         if plugin._terminating or not plugin.initializer.is_initialized:
             raise ServiceUnavailableError("LivingMemory is not ready")
-        engine = plugin.initializer.memory_engine
-        epoch = getattr(engine, "organize_epoch", 0)
-        task = asyncio.create_task(
-            self._read_granted(query, grant, origin, limit, ids=ids)
-        )
+        task = asyncio.create_task(self._read_granted(query, grant, origin, limit))
         self._reads.add(task)
         try:
-            hits = await task
-            return [] if replacement_changed(engine, epoch) else hits
+            return await task
         except asyncio.CancelledError as exc:
             if plugin._terminating:
                 raise ServiceUnavailableError("LivingMemory was unloaded") from exc
@@ -105,7 +87,7 @@ class PluginRecall:
         finally:
             self._reads.discard(task)
 
-    async def _read_granted(self, query, grant, origin, limit, *, ids=None):
+    async def _read_granted(self, query, grant, origin, limit):
         plugin = self.plugin
         service = plugin.page_api.external_handler.get_service()
         key = await service.authorize_plugin(grant)
@@ -138,7 +120,7 @@ class PluginRecall:
         with adapter_access(plugin.config_manager, origin.partition(":")[0]):
             if query is None:
                 rows = await recall._get_recent_memory_results(
-                    limit, scopes, persona, origin=origin, ids=ids
+                    limit, scopes, persona, origin=origin
                 )
             else:
                 engine._sync_embedding_provider()
@@ -150,9 +132,6 @@ class PluginRecall:
             visible = [row for row in rows if _visible(row.metadata, origin, persona)]
             live = await engine.agentic_service._apply_agentic_atom_policy(visible)
         await service.touch_plugin_grant(key)
-        if ids is not None:
-            by_id = {row.doc_id: row for row in live}
-            live = [by_id[i] for i in ids if i in by_id]
         return [
             MemoryHit(
                 id=int(row.doc_id),
@@ -169,9 +148,6 @@ class PluginRecall:
 
 def _visible(meta, origin, persona):
     """Shared scopes may contain other origins or ambiguous merged records."""
-    window = meta.get("source_window")
-    if isinstance(window, dict) and window.get("session_id") not in (None, "", origin):
-        return False
     return (
         meta.get("visibility", "public") == "public"
         and not meta.get("source_windows")

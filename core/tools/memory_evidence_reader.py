@@ -3,7 +3,6 @@
 import asyncio
 from typing import Any
 
-from ..managers.engine_context import replacement_changed
 from ..memory_scope import memory_scope_visible, merge_memory_scopes
 
 
@@ -22,7 +21,6 @@ async def read_memory_evidence_core(
     except (TypeError, ValueError):
         return {"status": "not_found"}
 
-    epoch = getattr(memory_engine, "organize_epoch", 0)
     doc = await memory_engine.get_memory_for_recall(memory_id)
     if not doc:
         return {"memory_id": memory_id, "status": "not_found"}
@@ -53,14 +51,8 @@ async def read_memory_evidence_core(
         "source_status": "not_requested",
         "source_messages": [],
     }
-
-    def current():
-        if replacement_changed(memory_engine, epoch):
-            return {"memory_id": memory_id, "status": "not_found"}
-        return result
-
     if not include_source:
-        return current()
+        return result
 
     # 无法从剩余原子证明已被清理的事实不在原文里，原子化原文统一保守拒绝。
     atom_backed = bool(metadata.get("atom_types")) or (
@@ -71,10 +63,10 @@ async def read_memory_evidence_core(
             source_status="lifecycle_limited",
             message="source withheld: atomized memories cannot prove full-source visibility",
         )
-        return current()
+        return result
     if not metadata.get("has_source"):
         result["source_status"] = "source_unavailable"
-        return current()
+        return result
     try:
         raw_source = await memory_engine.get_memory_source(memory_id)
     except asyncio.CancelledError:
@@ -87,10 +79,10 @@ async def read_memory_evidence_core(
             partial=True,
             message="retained source reading failed",
         )
-        return current()
+        return result
     if not raw_source:
         result["source_status"] = "source_unavailable"
-        return current()
+        return result
     result["source_status"] = "ok"
     for item in raw_source:
         if isinstance(item, dict):
@@ -111,4 +103,4 @@ async def read_memory_evidence_core(
                     "content": str(item),
                 }
             )
-    return current()
+    return result

@@ -12,34 +12,27 @@ export const DIAG_MESSAGES = {
   "diag.tabChannels": { zh: "频道记忆", en: "Channels", ru: "Каналы", ja: "チャンネル記憶" },
   "diag.currentMessage": { zh: "插件 · 当前消息只读", en: "Plugin · Live read", ru: "Плагин · Сообщение", ja: "プラグイン · 現在の会話" },
   "diag.background": { zh: "插件 · 指定会话只读", en: "Plugin · Scheduled read", ru: "Плагин · Фоновый чат", ja: "プラグイン · 指定の会話" },
-  "diag.organize": { zh: "插件 · 后台自动整理", en: "Plugin · Automatic background organization", ru: "Плагин · Фоновое упорядочение", ja: "プラグイン · バックグラウンド自動整理" },
-  "diag.allowOrganize": { zh: "允许后台自动整理", en: "Allow automatic background organization", ru: "Разрешить фоновое упорядочение", ja: "バックグラウンド自動整理を許可" },
-  "diag.organizeHint": {
-    zh: "单独授权后，插件可在后台读取指定私聊（FriendMessage）与人格的可见记忆，自动分组或撤销分组。原文保留。可随时在授权列表中吊销权限。",
-    en: "Allow background reading, grouping and undo for eligible memories in one private chat (FriendMessage) and persona. Original text is retained. Revoke access from the grants list at any time.",
-    ru: "Плагин сможет читать и группировать доступные воспоминания одного личного чата (FriendMessage) и персоны, а также отменять группировку. Исходный текст сохраняется. Доступ можно отозвать в списке разрешений.",
-    ja: "指定した個人チャット（FriendMessage）とペルソナの閲覧可能な記憶をバックグラウンドで読み取り、自動でグループ化または解除します。原文は保持されます。アクセス権一覧でいつでも取り消せます。"
+  "diag.atomEvents": { zh: "插件 · 原子事实分组", en: "Plugin · Group atomic facts", ru: "Плагин · Группировка атомарных фактов", ja: "プラグイン · 個別の事実のグループ化" },
+  "diag.allowAtomEvents": { zh: "允许后台读取和分组", en: "Allow background reading and grouping", ru: "Разрешить чтение и группировку в фоне", ja: "バックグラウンドでの読み取りとグループ化を許可" },
+  "diag.atomEventsHint": {
+    zh: "插件可在后台读取指定私聊和人格的原子事实，并按事件分组。这会改变聊天时自动注入的内容。",
+    en: "The plugin can read atomic facts in the background for this private chat and persona. Grouping them by event changes what is automatically added to the chat context.",
+    ru: "Плагин сможет в фоне читать атомарные факты для указанного личного чата и персоны. Группировка по событиям изменит то, что автоматически добавляется в контекст чата.",
+    ja: "指定した個人チャットとペルソナの個別の事実をバックグラウンドで読み取ります。出来事ごとにまとめると、チャットに自動挿入される内容が変わります。"
   },
-  "diag.replace": { zh: "插件 · 替换原生记忆", en: "Plugin · Replace native memories", ru: "Плагин · Замена воспоминаний", ja: "プラグイン · 記憶の置き換え" },
-  "diag.allowReplace": { zh: "允许替换原生记忆", en: "Allow native memory replacement", ru: "Разрешить замену воспоминаний", ja: "記憶の置き換えを許可" },
-  "diag.replaceHint": {
-    zh: "插件可读取指定私聊和人格的可见记忆。替换纯文本会生成新记忆并挂起原文，可能调用嵌入服务。插件也可关联原子事实，改变聊天时自动注入的内容。",
-    en: "The plugin can read eligible memories for this private chat and persona. Replacing plain text creates memories, suspends originals and may call the embedding service. The plugin can also link atomic facts to change automatic chat injection.",
-    ru: "Плагин сможет читать доступные воспоминания указанного личного чата и персоны. Замена текста создаёт новые воспоминания, приостанавливает использование исходных и может вызвать сервис эмбеддингов. Плагин также может связывать атомарные факты для автоматической подстановки в чат.",
-    ja: "指定した個人チャットとペルソナの記憶を読み取れます。テキストの置き換えでは記憶を新規作成し、原文の利用を停止します。埋め込みサービスを呼び出す場合があります。個々の事実を関連付け、チャットへの自動挿入内容を変更することもできます。"
+  "diag.atomEventsUndo": {
+    zh: "吊销后，相关事实暂停自动注入，分组仍保留。要撤销分组，请使用同一私聊和人格的有效分组授权。",
+    en: "Revocation stops automatic injection of the affected facts. Groups remain until undone using a valid grouping grant for the same private chat and persona.",
+    ru: "При отзыве доступа автоматическая подстановка этих фактов прекращается. Группы сохраняются. Для отмены группировки нужно действующее разрешение для того же личного чата и персоны.",
+    ja: "権限を取り消すと、対象の事実の自動挿入が停止し、グループは残ります。解除には同じ個人チャットとペルソナに対する有効なグループ化権限が必要です。"
   },
-  "diag.replaceUndo": {
-    zh: "重载或吊销授权不会撤销已提交的批次。吊销后，关联的原子事实停止自动注入。撤销需要绑定同一私聊和人格的有效替换授权。",
-    en: "Reloading or revoking access does not undo a batch. Revocation stops automatic injection of linked facts. Undo requires a valid replacement grant for the same private chat and persona.",
-    ru: "Перезагрузка или отзыв доступа не отменяют операцию. После отзыва связанные факты не подставляются в чат автоматически. Для отмены нужно действующее разрешение на замену для того же личного чата и персоны.",
-    ja: "再読み込みや権限の取り消しでは処理は元に戻りません。権限を取り消すと、関連付けた事実の自動挿入が停止します。元に戻すには、同じ個人チャットとペルソナに対する有効な置き換え権限が必要です。"
+  "diag.atomEventsRequired": {
+    zh: "请填写一个私聊 UMO（如 qq:FriendMessage:12345）和一个人格 ID，不可包含空白、逗号或星号。",
+    en: "Enter one private chat UMO (e.g. qq:FriendMessage:12345) and one persona ID without whitespace, commas or asterisks.",
+    ru: "Укажите один UMO личного чата (например, qq:FriendMessage:12345) и один ID персоны без пробелов, запятых и звёздочек.",
+    ja: "個人チャットの UMO（例 qq:FriendMessage:12345）とペルソナ ID を1つずつ入力してください。空白、カンマ、アスタリスクは使えません。"
   },
-  "diag.organizeRequired": {
-    zh: "请填写一个私聊 UMO（如 qq:FriendMessage:12345）和一个人格 ID，不可使用通配符。",
-    en: "Enter one private chat UMO (e.g. qq:FriendMessage:12345) and one persona ID without wildcards.",
-    ru: "Укажите один UMO личного чата (например, qq:FriendMessage:12345) и один ID персоны без подстановочных знаков.",
-    ja: "個人チャットの UMO（例 qq:FriendMessage:12345）とペルソナ ID を1つずつ入力してください。ワイルドカードは使えません。"
-  },
+  "diag.unknownGrant": { zh: "未识别的授权", en: "Unrecognized grant", ru: "Неизвестное разрешение", ja: "不明な権限" },
   "diag.httpRead": { zh: "HTTP · 只读", en: "HTTP · Read only", ru: "HTTP · Чтение", ja: "HTTP · 読み取り専用" },
   "diag.httpWrite": { zh: "HTTP · 读写", en: "HTTP · Read/write", ru: "HTTP · Чтение и запись", ja: "HTTP · 読み書き" },
   "diag.boundPersona": { zh: "人格 ID *", en: "Persona ID *", ru: "ID персоны *", ja: "ペルソナ ID *" },

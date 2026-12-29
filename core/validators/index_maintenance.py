@@ -11,7 +11,6 @@ import aiosqlite
 
 from astrbot.api import logger
 
-from ...storage.organize_replacement import sync_retired_indexes
 from ...storage.schema import MIGRATION_STATUS_SCHEMA_STATEMENTS
 from .index_vector_rebuild import IndexVectorRebuildMixin
 
@@ -45,8 +44,7 @@ class IndexValidator(IndexVectorRebuildMixin):
     DEFAULT_MAX_FAILURE_RATIO = 0.02
     VECTOR_SCHEMA_VERSION = "document-vector-v2"
     ACTIVE_DOCUMENT_SQL = (
-        # Keep an undoable source indexed but ineligible for search.
-        "COALESCE(json_extract(metadata, '$.status'), 'active') IN ('active', 'organized')"
+        "COALESCE(json_extract(metadata, '$.status'), 'active') = 'active'"
     )
 
     def get_provider_fingerprint(self) -> str:
@@ -219,7 +217,6 @@ class IndexValidator(IndexVectorRebuildMixin):
                 await db.execute(f"DROP TABLE IF EXISTS {old_table}")
                 await db.execute(f"ALTER TABLE {live_table} RENAME TO {old_table}")
                 await db.execute(f"ALTER TABLE {shadow_table} RENAME TO {live_table}")
-                await sync_retired_indexes(db, graph=False)
                 await db.commit()
             except Exception:
                 await db.rollback()

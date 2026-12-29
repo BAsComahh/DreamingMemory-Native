@@ -12,7 +12,7 @@ from astrbot.api import logger
 from ..memory_scope import normalize_memory_scopes
 from ..utils.json_utils import safe_json_dict
 from .vector_retriever import VectorRetriever, delete_faiss_documents_by_ids
-from .vector_search import ActiveVectorPairs, retrieve_vectors
+from .vector_search import retrieve_vectors
 
 
 @dataclass(slots=True)
@@ -30,16 +30,9 @@ class GraphVectorRetriever:
 
     _MAX_MEMORY_VECTOR_CHARS = 4000
 
-    def __init__(
-        self,
-        faiss_db,
-        config: dict[str, Any] | None = None,
-        *,
-        active_pairs: ActiveVectorPairs | None = None,
-    ):
+    def __init__(self, faiss_db, config: dict[str, Any] | None = None):
         self.faiss_db = faiss_db
         self.config = config or {}
-        self.active_pairs = active_pairs
 
     async def add_entry(self, content: str, metadata: dict[str, Any]) -> int:
         """Insert one graph entry into the vector database."""
@@ -159,7 +152,6 @@ class GraphVectorRetriever:
             k,
             metadata_filters,
             source_key="source_memory_id",
-            active_pairs=self.active_pairs,
             prefix=self.config.get("embedding_query_prefix", ""),
         )
 

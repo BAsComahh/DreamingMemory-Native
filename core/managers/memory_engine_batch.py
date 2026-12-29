@@ -56,6 +56,7 @@ class MemoryBatchService(EngineService):
                 (*memory_ids, *ownership_params),
             )
             memory_ids = [int(row[0]) for row in await cursor.fetchall()]
+        self._invalidate_search_cache()
         total_deleted = 0
         sql_batch_size = 200
 
@@ -112,8 +113,6 @@ class MemoryBatchService(EngineService):
                     exc_info=True,
                 )
                 raise
-            finally:
-                self._invalidate_retired()
 
             total_deleted += batch_deleted
 
@@ -248,13 +247,11 @@ class MemoryBatchService(EngineService):
         )
         active_documents = []
         metadata_updates: list[tuple[str, int]] = []
-        managed = False
         archived_at = time.time()
         for document in documents:
             metadata = safe_json_dict(document.get("metadata"))
             if str(metadata.get("status") or "active") == "archived":
                 continue
-            managed |= bool(metadata.get("organize_batch"))
             metadata.update(audit_metadata)
             metadata["status"] = "archived"
             metadata["archived_at"] = archived_at
@@ -267,21 +264,15 @@ class MemoryBatchService(EngineService):
 
         archived_ids = [int(document["id"]) for document in active_documents]
         placeholders = ",".join("?" * len(archived_ids))
-        try:
-            async with self._write_transaction() as connection:
-                await connection.executemany(
-                    "UPDATE documents SET metadata = ? WHERE id = ?",
-                    metadata_updates,
-                )
-                await connection.execute(
-                    f"DELETE FROM livingmemory_memories_fts WHERE doc_id IN ({placeholders})",
-                    archived_ids,
-                )
-        finally:
-            if managed:
-                self._invalidate_retired()
-            else:
-                self._invalidate_search_cache()
+        async with self._write_transaction() as connection:
+            await connection.executemany(
+                "UPDATE documents SET metadata = ? WHERE id = ?",
+                metadata_updates,
+            )
+            await connection.execute(
+                f"DELETE FROM livingmemory_memories_fts WHERE doc_id IN ({placeholders})",
+                archived_ids,
+            )
 
         embedding_storage = getattr(self.faiss_db, "embedding_storage", None)
         embedding_delete = getattr(embedding_storage, "delete", None)
@@ -302,6 +293,7 @@ class MemoryBatchService(EngineService):
                 )
 
         await self._delete_graph_and_atoms_for_batch(archived_ids)
+        self._invalidate_search_cache()
         logger.info(f"[归档] 已归档 {len(archived_ids)} 条记忆")
         return len(archived_ids)
 
@@ -313,8 +305,6 @@ class MemoryBatchService(EngineService):
         if not memory:
             return False
         metadata = safe_json_dict(memory.get("metadata"))
-        if metadata.get("organize_batch"):
-            return False
         if str(metadata.get("status") or "active") != "archived":
             return True
 
@@ -662,7 +652,7 @@ class MemoryBatchService(EngineService):
                     WHERE id > ?
                       AND COALESCE(
                           json_extract(metadata, '$.status'), 'active'
-                      ) IN ('active', 'organized')
+                      ) = 'active'
                     ORDER BY id
                     LIMIT ?
                     """,

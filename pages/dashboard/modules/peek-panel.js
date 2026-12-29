@@ -7,7 +7,6 @@ import {
   normalizeImportance,
   getDetailText,
   esc,
-  isOrganizeStatus,
   statusPill,
   statusLabel,
   typeLabel,
@@ -26,10 +25,6 @@ function detailImportance(detail) {
   if (detail.importance_scale !== "display") return normalizeImportance(detail.importance);
   const value = Number(detail.importance);
   return Number.isFinite(value) ? Math.min(10, Math.max(0, value)) : 5;
-}
-
-function isOrganizeMember(detail) {
-  return isOrganizeStatus(detail.status || detail.metadata?.status) || !!detail.metadata?.organize_batch;
 }
 
 export class PeekPanel {
@@ -243,8 +238,7 @@ export class PeekPanel {
 
     const id = detail.memory_id;
     const type = detail.memory_type || "GENERAL";
-    const status = detail.status || detail.metadata?.status || "active";
-    const managed = isOrganizeMember(detail);
+    const status = detail.status || "active";
     const importance = detailImportance(detail).toFixed(1);
     const content = getDetailText(detail);
     const created = detail.created_at || "--";
@@ -284,17 +278,12 @@ export class PeekPanel {
 
     // 操作按钮
     html += '<div class="memory-detail-actions">';
-    if (!managed) {
-      html += '<button class="btn btn-sm btn-secondary" id="peek-edit-btn"><i data-lucide="square-pen" aria-hidden="true"></i><span>' + window.t("detail.editBtn") + '</span></button>';
-    } else if (status !== "archived" && status !== "deleted") {
-      html += '<button class="btn btn-sm btn-secondary" id="peek-archive-btn">' + esc(window.t("system.consKeepArchive")) + '</button>';
-    }
-    if (!managed && sourceMessages.length >= 2) {
+    html += '<button class="btn btn-sm btn-secondary" id="peek-edit-btn"><i data-lucide="square-pen" aria-hidden="true"></i><span>' + window.t("detail.editBtn") + '</span></button>';
+    if (sourceMessages.length >= 2) {
       html += '<button class="btn btn-sm btn-secondary" id="peek-resummarize-btn"><i data-lucide="refresh-cw" aria-hidden="true"></i><span>' + window.t("detail.resummarizeBtn") + '</span></button>';
     }
     html += '<button class="btn btn-sm btn-danger" id="peek-delete-btn"><i data-lucide="trash-2" aria-hidden="true"></i><span>' + window.t("detail.deleteBtn") + '</span></button>';
     html += '</div>';
-    if (managed) html += '<p class="form-hint">' + esc(window.t("detail.organizeManaged")) + '</p>';
 
     // 内容区域
     html += '<div class="peek-section"><div class="peek-section-title">' + window.t("detail.content") + '</div>';
@@ -380,11 +369,9 @@ export class PeekPanel {
 
     // 绑定按钮事件
     const editBtn = document.getElementById("peek-edit-btn");
-    const archiveBtn = document.getElementById("peek-archive-btn");
     const resummarizeBtn = document.getElementById("peek-resummarize-btn");
     const delBtn = document.getElementById("peek-delete-btn");
     if (editBtn) editBtn.addEventListener("click", () => this.renderEditView(detail));
-    if (archiveBtn) archiveBtn.addEventListener("click", () => this.archiveOrganizeMember(detail));
     if (resummarizeBtn) resummarizeBtn.addEventListener("click", () => this.resummarizeMemory(id));
     if (delBtn) delBtn.addEventListener("click", () => this.deleteSingleMemory(parseInt(id)));
 
@@ -394,24 +381,6 @@ export class PeekPanel {
         this.close();
         if (window.lmFocusMemoryOnGraph) window.lmFocusMemoryOnGraph(id);
       });
-    }
-  }
-
-  async archiveOrganizeMember(detail) {
-    const memoryId = detail.memory_id;
-    const confirmed = await this.showConfirmDialog(
-      window.t("system.consKeepArchive"), window.t("detail.archiveOrganized", memoryId),
-      { destructive: false }
-    );
-    if (!confirmed) return;
-    try {
-      await this.api.post("memories/update", { memory_id: memoryId, field: "status", value: "archived" }, { retries: 0 });
-      showToast(window.t("detail.statusUpdated", statusLabel("archived")));
-      if (this.state._detailCache === detail) this.close();
-      if (window.lmRefreshMemories) await window.lmRefreshMemories();
-    } catch (error) {
-      if (this.state._detailCache === detail) this.renderDetailView(detail);
-      showToast(error.message || window.t("edit.updateFailed"), true);
     }
   }
 
@@ -437,7 +406,6 @@ export class PeekPanel {
    * @param {Object} detail - 记忆详情
    */
   renderEditView(detail) {
-    if (isOrganizeMember(detail)) return this.renderDetailView(detail);
     this.state.isEditing = true;
     this.state._detailCache = detail;
     this.state._nodeDetailCache = null;
@@ -779,9 +747,8 @@ export class PeekPanel {
       this._prevPeekContent = document.getElementById("peek-body").innerHTML;
 
       this._confirmPreviousFocus = document.activeElement || null;
-      const title = window.t("batchEdit.title", count);
       let html = '<div class="confirm-dialog" role="dialog" aria-modal="true" aria-label="' + esc(title) + '">';
-      html += '<div class="confirm-dialog-title">' + esc(title) + '</div>';
+      html += '<div class="confirm-dialog-title">' + esc(window.t("batchEdit.title", count)) + '</div>';
       html += '<div class="batch-edit-form">';
       html += '<label class="batch-edit-label" for="batch-edit-field">' + esc(window.t("batchEdit.field")) + '</label>';
       html += '<select id="batch-edit-field" class="input">';
@@ -823,12 +790,7 @@ export class PeekPanel {
     let html = '<label class="batch-edit-label" for="batch-edit-value">' + esc(window.t("batchEdit.value")) + '</label>';
     if (field === "status") {
       html += '<select id="batch-edit-value" class="input">';
-      const memory = this.state.memory;
-      const managed = memory?.items?.some(item => memory.selectedIds?.has(item.memory_id) &&
-        (isOrganizeStatus(item.status) || item.raw?.metadata?.organize_batch));
-      if (managed) html += '<option value="" disabled selected>—</option>';
       for (const status of ["active", "archived", "deleted"]) {
-        if (managed && status === "active") continue;
         html += '<option value="' + status + '">' + esc(window.t("status." + status)) + '</option>';
       }
       html += '</select>';

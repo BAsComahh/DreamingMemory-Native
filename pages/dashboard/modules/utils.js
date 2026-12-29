@@ -39,20 +39,13 @@ export function esc(text) {
   return String(text).replace(/[&<>"']/g, (ch) => ESC_MAP[ch]);
 }
 
-export function isOrganizeStatus(status) {
-  return ["organized", "organize_staged", "organize_retired"].includes(status);
-}
-
 /**
  * 渲染状态标签 pill
- * @param {string} status - 状态值
+ * @param {string} status - 状态值（active/archived/deleted）
  * @returns {string} HTML 字符串
  */
 export function statusPill(status) {
   const label = statusLabel(status);
-  if (isOrganizeStatus(status)) {
-    return '<span class="status-pill archived" title="' + esc(label) + '">' + esc(label) + '</span>';
-  }
   const cls = ["active", "archived", "deleted"].includes(status) ? status : "active";
   return '<span class="status-pill ' + cls + '">' + esc(label) + '</span>';
 }
@@ -63,7 +56,6 @@ export function statusPill(status) {
  * @returns {string} 显示文本
  */
 export function statusLabel(status) {
-  if (isOrganizeStatus(status)) return window.t("status." + status);
   if (status === "active") return window.t("status.active");
   if (status === "archived") return window.t("status.archived");
   if (status === "deleted") return window.t("status.deleted");

@@ -5,8 +5,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..storage.external_api_store import REPLACE_SCOPE
-from .organize_atoms import atom_scope, earliest, guarded_read, parents
+from ..storage import organize_store as store
+from ..storage.external_api_store import ATOM_SCOPE
+from .organize_atoms import atom_scope, available, earliest, guarded_read, parents
 
 
 @dataclass(frozen=True)
@@ -17,18 +18,20 @@ class Window:
     bound: bool
     limit: int
     candidates: int
+    batch: int
 
 
 async def _has_live_pair(db, scope, origin, persona):
-    # Use only ownership/lifecycle columns here. A revoked batch or an
-    # event with a single surviving parent cannot justify a wider search.
-    # The hit snapshot below still checks the exact grants and contents.
+    # Only a live, authorized link between distinct parents warrants a wider
+    # candidate window. The final snapshot checks ownership and content again.
     return await db.execute_fetchall(
-        """SELECT 1 FROM organize_atom_refs r
-          JOIN external_api_keys k ON k.id=r.key_id AND k.created_at=r.issued
+        """SELECT 1 FROM organize_atom_parents p
+          JOIN organize_atom_batches b ON b.scope=p.scope AND b.revision=p.revision
+          JOIN organize_atom_refs r ON r.parent_uid=p.parent_uid
+          JOIN external_api_keys k ON k.id=b.key_id AND k.created_at=b.issued
           JOIN memory_atoms a ON a.id=r.atom_id
           JOIN documents d ON d.id=a.parent_memory_id AND d.doc_id=r.parent_uid
-          WHERE r.scope=? AND k.revoked_at IS NULL
+          WHERE p.scope=? AND k.revoked_at IS NULL
             AND json_array_length(k.scopes)=1 AND json_extract(k.scopes,'$[0]')=?
             AND json_array_length(k.allowed_scopes)=1
             AND json_extract(k.allowed_scopes,'$[0]')=?
@@ -38,28 +41,15 @@ async def _has_live_pair(db, scope, origin, persona):
             AND a.session_id=? AND a.persona_id=?
             AND coalesce(json_extract(d.metadata,'$.status'),'active')='active'
           GROUP BY r.event_id HAVING count(DISTINCT d.id)>1 LIMIT 1""",
-        (scope, REPLACE_SCOPE, origin, persona, time.time(), origin, persona),
+        (scope, ATOM_SCOPE, origin, persona, time.time(), origin, persona),
     )
 
 
 async def window_for(engine, access, origin, private, limit):
-    """A dedicated scope opts in at first commit. Never rely on RAM after restart."""
     db = getattr(engine, "db_connection", None)
     if db is None or not isinstance(getattr(engine, "db_path", None), (str, Path)):
         return None
-    tables = await db.execute_fetchall(
-        "SELECT name FROM sqlite_master WHERE type='table' "
-        "AND name IN ('organize_revisions','organize_atom_refs')"
-    )
-    if not tables:
-        return None
     scope = atom_scope(origin, access.persona_id)
-    if not any(r[0] == "organize_atom_refs" for r in tables):
-        if await db.execute_fetchall(
-            "SELECT 1 FROM organize_revisions WHERE scope=? LIMIT 1", (scope,)
-        ):
-            raise ValueError("Missing atom reference store")
-        return None
     bound = bool(
         private
         and access.allowed
@@ -68,69 +58,75 @@ async def window_for(engine, access, origin, private, limit):
         and access.recall_persona_id == access.persona_id
         and not access.extra_read_scopes
     )
-    count = limit
-    if (
-        bound
-        and engine.atom_enabled
-        and not engine.config.get("rerank_enabled")
-        and await _has_live_pair(db, scope, origin, access.persona_id)
-    ):
-        # One search, no second vector or remote rerank request. Widen only
-        # while collecting candidates, not the number of injected events.
-        count = max(limit, min(20, 2 * limit + 6))
-    return Window(origin, access.persona_id, scope, bound, limit, count)
+    count, batch = limit, 0
+    if bound and store.installed(await db.execute_fetchall(store.TABLES)):
+        batch = (await db.execute_fetchall(store.LATEST, (scope,)))[0][0]
+        if (
+            batch
+            and available(engine)
+            and not engine.config.get("rerank_enabled")
+            and await _has_live_pair(db, scope, origin, access.persona_id)
+        ):
+            count = max(limit, min(20, 2 * limit + 6))
+    return Window(origin, access.persona_id, scope, bound, limit, count, batch)
 
 
-def _read(db, ids, window, enabled):
-    """One snapshot covers ownership, atom content, versions and grant revocation."""
-    db.execute("BEGIN")
-    marks = ",".join("?" for _ in ids)
-    docs = db.execute(
-        f"SELECT id,doc_id,metadata FROM documents WHERE id IN ({marks})", ids
-    ).fetchall()
-    states = {key: (uid, json.loads(raw)) for key, uid, raw in docs}
-    refs = db.execute(
-        f"""SELECT d.id,r.atom_id,r.scope,r.stamp,r.event_id,r.position,
-                   k.scopes,k.allowed_scopes,k.allowed_personas
-            FROM documents d JOIN organize_atom_refs r ON d.doc_id=r.parent_uid
-            LEFT JOIN external_api_keys k ON k.id=r.key_id AND k.created_at=r.issued
-                 AND k.revoked_at IS NULL WHERE d.id IN ({marks})""",
-        ids,
+async def identities(engine, recalled):
+    """Bind ranked, previous-turn and filler hits before reading the profile."""
+    ids = tuple(m.doc_id for m in recalled if m.doc_id is not None)
+    if not ids:
+        return {}
+    return dict(
+        await engine.db_connection.execute_fetchall(
+            f"SELECT id,doc_id FROM documents WHERE id IN ({','.join('?' for _ in ids)})",
+            ids,
+        )
     )
-    claimed, valid = set(), {}
-    for key, aid, scope, stamp, event, pos, rights, origins, roles in refs:
-        claimed.add(key)
+
+
+def _read(db, uids, window, enabled):
+    """One snapshot covers only the selected parents, their facts and grants."""
+    marks = ",".join("?" for _ in uids)
+    docs = db.execute(
+        f"SELECT id,doc_id,metadata FROM documents WHERE id IN ({marks})", tuple(uids)
+    )
+    states = {k: json.loads(raw) for k, uid, raw in docs if uid and uids[k] == uid}
+    claimed, protected, valid = set(), set(), {}
+    if not store.installed(db.execute(store.TABLES)):
+        return states, claimed, protected, valid, {}
+    refs = db.execute(
+        f"""SELECT d.id,p.scope,p.revision,r.atom_id,r.stamp,r.event_id,r.position,
+                   k.scopes,k.allowed_scopes,k.allowed_personas
+            FROM documents d JOIN organize_atom_parents p ON d.doc_id=p.parent_uid
+            LEFT JOIN organize_atom_refs r ON r.parent_uid=p.parent_uid
+            LEFT JOIN organize_atom_batches b ON b.scope=p.scope AND b.revision=p.revision
+            LEFT JOIN external_api_keys k ON k.id=b.key_id AND k.created_at=b.issued
+                 AND k.revoked_at IS NULL WHERE d.id IN ({marks})""",
+        tuple(uids),
+    )
+    for key, scope, revision, aid, stamp, event, pos, rights, origins, roles in refs:
+        protected.add(key)
+        if revision is not None or scope != window.scope:
+            claimed.add(key)
         if (
             scope == window.scope
             and rights
-            and json.loads(rights) == [REPLACE_SCOPE]
+            and event
+            and json.loads(rights) == [ATOM_SCOPE]
             and json.loads(origins) == [window.origin]
             and json.loads(roles) == [window.persona]
         ):
             valid[(key, aid, stamp)] = (event, pos)
-    # Limit the post-undo guard to previously selected parents. Another
-    # document in this chat may use an unrelated native visibility policy.
-    scopes = {
-        atom_scope(m.get("session_id"), m.get("persona_id")) for _, m in states.values()
-    }
-    scopes.add(window.scope)
-    remaining = {uid: k for k, (uid, _) in states.items() if k not in claimed}
-    protected = set(claimed)
-    if remaining:
-        prior = db.execute(
-            f"""SELECT DISTINCT p.value FROM organize_revisions r
-                CROSS JOIN json_each(r.payload, '$.parents') p
-                WHERE r.scope IN ({",".join("?" for _ in scopes)})
-                  AND r.request_id IS NOT NULL
-                  AND p.value IN ({",".join("?" for _ in remaining)})""",
-            (*scopes, *remaining),
+    live = {}
+    if (
+        protected
+        and enabled
+        and window.bound
+        and db.execute(store.LATEST, (window.scope,)).fetchone()[0] == window.batch
+    ):
+        live = parents(
+            db, protected.intersection(states), window.origin, window.persona
         )
-        protected.update(remaining[row[0]] for row in prior)
-    live = (
-        parents(db, protected, window.origin, window.persona)
-        if enabled and window.bound
-        else {}
-    )
     return states, claimed, protected, valid, live
 
 
@@ -162,14 +158,10 @@ def _entry(ordered):
     }
 
 
-def _resolve(engine, window, hits, query, fallback, db):
-    ids = list(dict.fromkeys(h["id"] for h in hits if h.get("id") is not None))
-    if not ids:
-        return hits[: window.limit], None
-    states, claimed, protected, links, live = _read(
-        db, ids, window, engine.atom_enabled
-    )
-    db.rollback()
+def _resolve(engine, window, hits, query, fallback, uids, db):
+    if not uids:
+        return [], None
+    states, claimed, protected, links, live = _read(db, uids, window, available(engine))
     result = _select(
         engine, window, hits, query, fallback, states, claimed, protected, links, live
     )
@@ -185,12 +177,28 @@ def _select(
     now = time.time()
     for rank, hit in enumerate(hits):
         key = hit.get("id")
-        if key is not None and key not in states:
+        if key not in states:
             continue
+        meta = states[key]
         if key not in protected:
-            ready.append((rank, 0, hit))
+            # Honor the native policy (including archived channel scopes),
+            # but never carry a hit across a change of owner or visibility.
+            if all(
+                hit["metadata"].get(field) == meta.get(field)
+                for field in (
+                    "session_id",
+                    "source_session_id",
+                    "persona_id",
+                    "adapter_id",
+                    "create_time",
+                    "status",
+                    "superseded_by",
+                    "visibility",
+                    "disclosed",
+                )
+            ):
+                ready.append((rank, 0, hit))
             continue
-        meta = states[key][1]
         atom_ids = hit["metadata"].get("retrieved_atom_ids") or []
         parent = live.get(key)
         if parent is None or not engine.atom_enabled or not atom_ids:
@@ -246,7 +254,7 @@ def _select(
     return [row for _, _, row in ready[: window.limit]]
 
 
-async def resolve(engine, window, hits, query, recalled, check_access, project):
+async def resolve(engine, window, hits, query, recalled, uids, check_access):
     fallback = {
         m.doc_id
         for m in recalled
@@ -256,7 +264,6 @@ async def resolve(engine, window, hits, query, recalled, check_access, project):
     return await guarded_read(
         engine,
         path,
-        lambda db: _resolve(engine, window, hits, query, fallback, db),
+        lambda db: _resolve(engine, window, hits, query, fallback, uids, db),
         check_access,
-        project=project,
     )

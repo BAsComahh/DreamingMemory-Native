@@ -178,18 +178,12 @@ class DualRouteRetriever:
                 if not memory:
                     continue
                 memory_content = str(memory.get("text") or memory_content)
-                # AstrBot can return the persisted JSON string for graph-only hits.
-                # Discarding it also discards the parent's suspension and identity.
-                raw_metadata = memory.get("metadata")
-                memory_metadata = safe_json_dict(raw_metadata)
-                if not memory_metadata and not isinstance(raw_metadata, dict):
-                    continue
+                # The host batch loader can return JSON text. Keep the parent
+                # identity and visibility fields for final hit validation.
+                memory_metadata = safe_json_dict(
+                    memory.get("metadata") or memory_metadata
+                )
 
-            if (
-                memory_metadata.get("organize_batch")
-                and memory_metadata.get("status") != "active"
-            ):
-                continue
             final_score = min(
                 1.0,
                 document_weight * doc_signal

@@ -1,4 +1,4 @@
-"""LivingMemory services for AstrBot 4.30.4 and later."""
+"""LivingMemory read service for AstrBot 4.30.4 and later."""
 
 from typing import Protocol, TypedDict
 
@@ -13,52 +13,12 @@ class MemoryInfo(TypedDict):
 
 
 class MemoryHit(TypedDict):
-    """An eligible document. Score is None for recent and resolve."""
+    """An eligible document. Score is null on chronological reads."""
 
     id: int
     text: str
     metadata: MemoryInfo
     score: float | None
-
-
-@service_contract("memory-organize")
-class MemoryOrganizeService(Protocol):
-    """Separate, opt-in background capability for one private conversation."""
-
-    async def pending(
-        self,
-        *,
-        grant: str,
-        origin: str,
-        cursor: list | None = None,
-        limit: int = 20,
-        replace: bool = False,
-    ) -> dict: ...
-
-    async def candidates(
-        self, source_id: int, part: int, *, grant: str, origin: str, limit: int = 5
-    ) -> dict: ...
-
-    async def publish(
-        self,
-        revision: str,
-        request_id: str,
-        groups: list,
-        *,
-        grant: str,
-        origin: str,
-        replace: bool = False,
-    ) -> int: ...
-
-    async def undo(
-        self,
-        revision: str,
-        batch: int,
-        *,
-        grant: str,
-        origin: str,
-        replace: bool = False,
-    ) -> int: ...
 
 
 @service_contract("memory-recall")
@@ -90,14 +50,19 @@ class MemoryRecallService(Protocol):
         """
         ...
 
-    async def resolve(
-        self, ids: list[int], *, grant: str, origin: str | None = None
-    ) -> list[MemoryHit]:
-        """Return visible hits in request order, skipping missing or hidden IDs.
 
-        Provide 1–20 distinct integers from 1 to 2**63 - 1 in a list.
-        Booleans are invalid. Scores are None. Grant and origin follow recent.
-        Raises ValueError for invalid IDs, PermissionError for denied access,
-        and ServiceUnavailableError while the provider is unavailable.
-        """
-        ...
+@service_contract("memory-organize")
+class MemoryOrganizeService(Protocol):
+    """Link live facts in one private conversation under a background grant."""
+
+    async def pending(
+        self, *, grant: str, origin: str, cursor: list | None = None, limit: int = 20
+    ) -> dict: ...
+
+    async def publish(
+        self, revision: str, request_id: str, groups: list, *, grant: str, origin: str
+    ) -> int: ...
+
+    async def undo(
+        self, revision: str, batch: int, *, grant: str, origin: str
+    ) -> int: ...

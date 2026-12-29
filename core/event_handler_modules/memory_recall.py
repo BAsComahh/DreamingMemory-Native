@@ -17,7 +17,6 @@ from astrbot.api.provider import ProviderRequest
 
 from .. import atom_event_recall
 from ..astrbot_compat import TextPart, get_event_turn_checkpoint
-from ..managers.engine_context import replacement_changed
 from ..memory_scope import (
     is_event_memory_allowed,
     is_suspicious_session_id,
@@ -73,7 +72,6 @@ class MemoryRecall:
                 用于在检测到 WebUI 编辑/重试回滚后取消过期总结任务
         """
         self._previous_hits = OrderedDict()
-        self.organizer: Any = None
         self.context = context
         self.config_manager = config_manager
         self.memory_engine = memory_engine
@@ -316,7 +314,6 @@ class MemoryRecall:
                     f"[{session_id}] 开始记忆召回，查询='{query_for_search[:80]}...'"
                 )
 
-                epoch = getattr(self.memory_engine, "organize_epoch", 0)
                 atom_window = None
                 with trace_request_context(
                     session_id=session_id,
@@ -364,6 +361,18 @@ class MemoryRecall:
                     )
                     recalled_memories = recalled_memories + carried
 
+                uids = {}
+                if atom_window and recalled_memories:
+                    try:
+                        uids = await atom_event_recall.identities(
+                            self.memory_engine, recalled_memories
+                        )
+                    except Exception:
+                        logger.warning(
+                            "无法复核记忆来源，本轮仅保留档案", exc_info=True
+                        )
+                        recalled_memories = []
+
                 # 用户档案是固定短块：不占 top_k 名额，只计入追加的注入字符预算。
                 # 档案按人格分区存储，读取用真实人格，不受检索开关影响（#438）。
                 profile_text = await self._load_profile_injection_text(
@@ -389,16 +398,6 @@ class MemoryRecall:
                         for mem in recalled_memories
                     ]
 
-                    async def project(hits):
-                        # Ordinary grouping can split a selected document into
-                        # several entries. Apply it after the atomic slot limit
-                        # and before the final access / expiry check.
-                        if self.organizer is None or is_group:
-                            return hits
-                        return await self.organizer.project(
-                            session_id, recall_access.persona_id, hits
-                        )
-
                     try:
                         if atom_window is not None:
 
@@ -421,11 +420,9 @@ class MemoryRecall:
                                 memory_list,
                                 query_for_search,
                                 recalled_memories,
+                                uids,
                                 check_access,
-                                project,
                             )
-                        else:
-                            memory_list = await project(memory_list)
                         memory_str = format_memories_for_injection(
                             memory_list,
                             private_notice=self._private_memory_notice(),
@@ -439,10 +436,6 @@ class MemoryRecall:
                         )
                         memory_str = ""
 
-                # Includes cached hits, recent fillers and previous-turn anchors.
-                # No await between this check and appending the temporary part.
-                if replacement_changed(self.memory_engine, epoch):
-                    memory_str = ""
                 if memory_str and profile_text:
                     injection_text = attach_profile_to_memory_injection(
                         memory_str, profile_text
@@ -498,7 +491,7 @@ class MemoryRecall:
                     )
                     logger.debug(
                         f"[{session_id}] 成功向用户消息末尾注入 "
-                        f"{len(recalled_memories) if recalled_memories else 0} 条记忆"
+                        f"{len(memory_list) if memory_str else 0} 条候选记忆"
                         f"；用户档案={'有' if profile_text else '无'}"
                     )
                 else:
