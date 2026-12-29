@@ -118,6 +118,8 @@ class GraphKeywordRetriever:
             self.graph_store.search_node_ids_by_tokens(
                 tokens=tokens,
                 limit=max(limit * 3, 12),
+                session_id=session_id,
+                persona_id=persona_id,
             ),
         )
         expansion_limit = max(self.expansion_limit, limit * 3)

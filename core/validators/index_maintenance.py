@@ -11,6 +11,7 @@ import aiosqlite
 
 from astrbot.api import logger
 
+from ...storage.organize_replacement import sync_retired_indexes
 from ...storage.schema import MIGRATION_STATUS_SCHEMA_STATEMENTS
 from .index_vector_rebuild import IndexVectorRebuildMixin
 
@@ -218,6 +219,7 @@ class IndexValidator(IndexVectorRebuildMixin):
                 await db.execute(f"DROP TABLE IF EXISTS {old_table}")
                 await db.execute(f"ALTER TABLE {live_table} RENAME TO {old_table}")
                 await db.execute(f"ALTER TABLE {shadow_table} RENAME TO {live_table}")
+                await sync_retired_indexes(db, graph=False)
                 await db.commit()
             except Exception:
                 await db.rollback()

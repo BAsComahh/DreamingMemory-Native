@@ -351,6 +351,7 @@ class MemoryEngine:
         self.graph_vector_retriever = GraphVectorRetriever(
             self.graph_vector_db,
             self.config,
+            active_pairs=self.graph_store.active_vector_pairs,
         )
         self.graph_retriever = GraphRetriever(
             self.graph_keyword_retriever,

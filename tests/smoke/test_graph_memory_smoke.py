@@ -1,6 +1,7 @@
 """Smoke tests for graph memory critical user flows."""
 
 import asyncio
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -44,13 +45,22 @@ async def _create_engine(tmp_path: Path) -> MemoryEngine:
 
 
 async def _seed_memory(engine: MemoryEngine) -> int:
-    return await engine.add_memory(
+    memory_id = await engine.add_memory(
         content=MEMORY_CONTENT,
         session_id=SESSION_ID,
         persona_id=PERSONA_ID,
         importance=0.9,
         metadata=dict(MEMORY_METADATA),
     )
+    # The real document store shares LM's SQLite database. Mirror the
+    # in-memory fake there so graph vectors have a verifiable live parent.
+    row = engine.faiss_db.docs[memory_id]
+    async with engine._write_transaction() as db:
+        await db.execute(
+            "INSERT INTO documents(id,doc_id,text,metadata) VALUES(?,?,?,?)",
+            (memory_id, row["doc_id"], row["text"], json.dumps(row["metadata"])),
+        )
+    return memory_id
 
 
 async def _settle_background_tasks() -> None:

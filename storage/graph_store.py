@@ -15,6 +15,7 @@ from astrbot.api import logger
 from .graph_store_read import GraphStoreReadMixin
 from .graph_store_snapshot import GraphStoreSnapshotMixin
 from .graph_store_write import GraphStoreWriteMixin
+from .organize_replacement import sync_retired_indexes
 from .schema import GRAPH_SCHEMA_STATEMENTS
 from .sqlite_connection import SQLiteReader, open_connection
 
@@ -169,6 +170,8 @@ class GraphStore(
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_graph_entry_nodes_node ON graph_entry_nodes(node_id)"
             )
+            if await self._documents_table_exists(db):
+                await sync_retired_indexes(db, graph=True)
             await db.commit()
 
     @asynccontextmanager

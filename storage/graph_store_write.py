@@ -12,6 +12,7 @@ import aiosqlite
 
 from ..core.models.graph_models import GraphEdge, GraphEntry, GraphNode
 from ..core.utils.json_utils import safe_json_dict
+from .organize_replacement import sync_retired_indexes
 
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
@@ -22,6 +23,7 @@ class GraphStoreWriteMixin:
 
     if TYPE_CHECKING:
         _SQLITE_BATCH_SIZE: int
+        _documents_table_available: bool
 
         def _connect(self) -> AbstractAsyncContextManager[aiosqlite.Connection]: ...
 
@@ -321,10 +323,16 @@ class GraphStoreWriteMixin:
             assert cursor.lastrowid is not None
             entry_id = int(cursor.lastrowid)
 
-        await db.execute(
-            "INSERT INTO livingmemory_graph_entries_fts(entry_id, content) VALUES (?, ?)",
-            (entry_id, self._tokenize_cjk_text(entry.content)),
+        # A queued graph update can arrive after the source was retired.
+        sql = (
+            "INSERT INTO livingmemory_graph_entries_fts(entry_id, content) SELECT ?, ?"
         )
+        params = [entry_id, self._tokenize_cjk_text(entry.content)]
+        if self._documents_table_available:
+            sql += """ WHERE NOT EXISTS (SELECT 1 FROM documents WHERE id=?
+                       AND json_extract(metadata,'$.status')='organize_retired')"""
+            params.append(entry.source_memory_id)
+        await db.execute(sql, params)
         entry_node_rows = [
             (entry_id, node_id)
             for node_id in (
@@ -451,6 +459,7 @@ class GraphStoreWriteMixin:
                     FROM shadow_graph.livingmemory_graph_entries_fts
                     """
                 )
+                await sync_retired_indexes(db, graph=True)
                 cursor = await db.execute("SELECT id, canonical_value FROM graph_nodes")
                 await db.executemany(
                     "INSERT INTO livingmemory_graph_nodes_bigram_fts(rowid, tokenized) "

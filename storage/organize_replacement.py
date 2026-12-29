@@ -3,6 +3,22 @@
 import json
 from hashlib import sha256
 
+from .schema import DOCUMENT_STATUS_EXPRESSION
+
+_TABLES = """SELECT name FROM sqlite_master WHERE type='table' AND name IN (
+    'organize_members', 'documents', 'livingmemory_memories_fts',
+    'graph_entries', 'livingmemory_graph_entries_fts')"""
+
+
+def _remove_fts(tables, ids):
+    # The unindexed ID columns require a scan. Delete a whole set per corpus,
+    # never one scan per event. Keep graph structure and vector IDs for GC.
+    if "livingmemory_memories_fts" in tables:
+        yield f"DELETE FROM livingmemory_memories_fts WHERE doc_id IN ({ids})"
+    if {"graph_entries", "livingmemory_graph_entries_fts"} <= tables:
+        yield f"""DELETE FROM livingmemory_graph_entries_fts WHERE entry_id IN (
+            SELECT id FROM graph_entries WHERE source_memory_id IN ({ids}))"""
+
 
 def _install(db):
     # Use the stable document UUID. SQLite may reuse a deleted integer row ID.
@@ -24,7 +40,21 @@ def _install(db):
                 AND json_extract(OLD.metadata,'$.status')!='active'))
         BEGIN SELECT RAISE(ABORT,'Use organization undo'); END"""
     )
+    for _, sql in _source_triggers({row[0] for row in db.execute(_TABLES)}):
+        db.execute(sql)
+
+
+def _source_triggers(tables):
     # A deletion or retirement of a source must also retire its derivatives.
+    # Update documents before touching FTS5: after a schema swap, opening a
+    # virtual table first can break trigger resolution on older connections.
+    affected = """SELECT id FROM documents WHERE doc_id IN (
+        SELECT e.uid FROM organize_members s JOIN organize_members e
+        ON s.scope=e.scope AND s.revision=e.revision
+        WHERE s.uid=OLD.doc_id AND e.original=0
+    ) AND OLD.id IN (SELECT value FROM json_each(metadata,'$.consolidated_from'))"""
+    retired = affected + " AND json_extract(metadata,'$.status')='organize_retired'"
+    cleanup = "".join(sql + ";" for sql in _remove_fts(tables, retired))
     for name, operation in (("delete", "DELETE"), ("retire", "UPDATE OF metadata")):
         condition = (
             ""
@@ -36,21 +66,38 @@ def _install(db):
                 "json_extract(NEW.metadata,'$.superseded_by') IS NOT NULL)"
             )
         )
-        db.execute(
-            f"""CREATE TRIGGER IF NOT EXISTS organize_on_{name}
+        trigger = f"organize_on_{name}"
+        yield (
+            trigger,
+            f"""CREATE TRIGGER IF NOT EXISTS {trigger}
             AFTER {operation} ON documents
             WHEN EXISTS (SELECT 1 FROM organize_members WHERE uid=OLD.doc_id AND original=1)
             {condition}
             BEGIN
                 UPDATE documents SET metadata=json_set(metadata,'$.status','organize_retired')
-                WHERE doc_id IN (
-                    SELECT e.uid FROM organize_members s JOIN organize_members e
-                    ON s.scope=e.scope AND s.revision=e.revision
-                    WHERE s.uid=OLD.doc_id AND e.original=0
-                ) AND json_extract(metadata,'$.status')='active'
-                  AND OLD.id IN (SELECT value FROM json_each(metadata,'$.consolidated_from'));
-            END"""
+                WHERE id IN ({affected}) AND json_extract(metadata,'$.status')='active';
+                {cleanup}
+            END""",
         )
+
+
+async def sync_retired_indexes(db, *, graph):
+    """Refresh existing source guards and purge stale rows before exposing an index."""
+    tables = {row[0] for row in await db.execute_fetchall(_TABLES)}
+    if not {"organize_members", "documents"} <= tables:
+        return
+    if not db.in_transaction:
+        await db.execute("BEGIN IMMEDIATE")
+    # SQLite rewrites trigger references during ALTER TABLE RENAME. Rebind
+    # in the same transaction as the swap, before dropping the old table.
+    for trigger, sql in _source_triggers(tables):
+        await db.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+        await db.execute(sql)
+    retired = f"SELECT id FROM documents WHERE {DOCUMENT_STATUS_EXPRESSION}='organize_retired'"
+    if await db.execute_fetchall(retired + " LIMIT 1"):
+        targets = tables - {"livingmemory_memories_fts" if graph else "graph_entries"}
+        for sql in _remove_fts(targets, retired):
+            await db.execute(sql)
 
 
 def document_stamp(text, meta):
@@ -142,6 +189,10 @@ def restore(db, scope, revision, vectors):
     ):
         raise ValueError("Organization members changed, cannot undo")
     _indexed(db, {key for old, _, key, _, _ in rows if old}, vectors)
+    retired = [key for old, _, key, _, _ in rows if not old]
+    tables = {row[0] for row in db.execute(_TABLES)}
+    for sql in _remove_fts(tables, ",".join("?" for _ in retired)):
+        db.execute(sql, retired)
     db.execute(
         "DELETE FROM organize_members WHERE scope=? AND revision=? AND original=1",
         (scope, revision),
