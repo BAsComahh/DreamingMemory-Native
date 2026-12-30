@@ -220,6 +220,24 @@ class ConversationStore(ConversationStoreMaintenanceMixin):
             }
         )
 
+    async def activity_times(
+        self, session_id: str
+    ) -> tuple[float, float | None] | None:
+        """Read only activity clocks. A late delivery can move last_active_at back."""
+        async with (
+            self._write_lock,
+            self._conn.execute(
+                """
+                SELECT s.last_active_at,
+                    (SELECT MAX(m.timestamp) FROM messages m WHERE m.session_id=s.session_id)
+                FROM sessions s WHERE s.session_id=?
+                """,
+                (session_id,),
+            ) as cursor,
+        ):
+            row = await cursor.fetchone()
+            return (row[0], row[1]) if row else None
+
     async def get_summary_state(self, session_id: str) -> tuple[int, dict]:
         """Read the current count and progress together, without loading participants."""
         rows = list(

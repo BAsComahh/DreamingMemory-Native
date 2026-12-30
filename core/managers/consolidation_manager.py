@@ -20,10 +20,18 @@ from ..utils.json_utils import safe_json_dict
 class MemoryConsolidationManager:
     """按配置定期整合记忆库。"""
 
-    def __init__(self, memory_engine, memory_processor, config_manager):
+    def __init__(
+        self,
+        memory_engine,
+        memory_processor,
+        config_manager,
+        *,
+        conversation_store=None,
+    ):
         self.memory_engine = memory_engine
         self.memory_processor = memory_processor
         self.config_manager = config_manager
+        self.conversation_store = conversation_store
         # Minimum interval between reflection-triggered runs to avoid per-message storms.
         self._run_lock = asyncio.Lock()
         self.write_lock = asyncio.Lock()

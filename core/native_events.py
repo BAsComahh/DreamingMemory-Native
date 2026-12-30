@@ -14,7 +14,8 @@ from pathlib import Path
 from ..storage import organize_store
 from ..storage.sqlite_connection import BUSY_TIMEOUT_MS
 from . import organize_atoms as atoms
-from .memory_scope import adapter_visible
+from .memory_scope import adapter_visible, plugin_origin_sql
+from .utils.formatting import _MAX_INJECTION_ENTRY_CHARS, _compact_injection_text
 
 # No copies of text in the receipt. Names in this table describe an exact
 # ownership transfer, not a best-effort instruction to regenerate old facts.
@@ -150,35 +151,120 @@ def ensure_fresh(db, request):
         raise ValueError("Uncommitted event staging found; inspect the isolated copy")
 
 
+def _usable(db, p, installed):
+    meta = p.metadata
+    return (
+        adapter_visible(meta)
+        and not meta.get("dream_event")
+        and bool(meta.get("atom_types"))
+        and len({f.content for f in p.facts}) == len(p.facts)
+        and not (
+            installed
+            and db.execute(
+                "SELECT 1 FROM organize_atom_parents WHERE parent_uid=?", (p.uid,)
+            ).fetchone()
+        )
+    )
+
+
 def selection(db, ids, origin, persona):
     scope = atoms.atom_scope(origin, persona)
     installed = organize_store.installed(db.execute(organize_store.TABLES))
     current = atoms.parents(db, ids, origin, persona)
     if set(current) != set(ids):
         raise ValueError("Missing or ineligible event sources")
-    for p in current.values():
-        meta = p.metadata
-        if (
-            not adapter_visible(meta)
-            or meta.get("dream_event")
-            or not meta.get("atom_types")
-            or len({f.content for f in p.facts}) != len(p.facts)
-            or (
-                installed
-                and db.execute(
-                    "SELECT 1 FROM organize_atom_parents WHERE parent_uid=?", (p.uid,)
-                ).fetchone()
-            )
-        ):
-            raise ValueError("Ambiguous, bound or unowned source")
-    ordered = sorted(ids, key=lambda k: (current[k].metadata["create_time"], k))
+    if not all(_usable(db, p, installed) for p in current.values()):
+        raise ValueError("Ambiguous, bound or unowned source")
+    return _ordered(scope, current)
+
+
+def _ordered(scope, current):
+    ordered = sorted(current, key=lambda k: (current[k].metadata["create_time"], k))
     version = atoms._digest([scope, [(k, current[k].version) for k in ordered]])
     return {k: current[k] for k in ordered}, version
 
 
 def preview(db, ids, origin, persona):
     current, revision = selection(db, ids, origin, persona)
+    return _items(current, revision)
+
+
+def _items(current, revision):
     return {"revision": revision, "items": [p.item(k) for k, p in current.items()]}
+
+
+def dream_preview(db, origin, persona, request_id):
+    """Count eligible parents, not fragments. Never sample other scopes to fill a page."""
+    scope = atoms.atom_scope(origin, persona)
+    receipts = _exists(db)
+    if (
+        receipts
+        and db.execute(
+            "SELECT 1 FROM livingmemory_event_merges "
+            "WHERE scope=? AND json_type(manifest,'$.cleanup') IS NOT NULL LIMIT 1",
+            (scope,),
+        ).fetchone()
+    ):
+        return {"status": "maintenance"}, None
+
+    # Before the first successful switch even the receipts table may be absent.
+    orphan = (
+        "SELECT 1 FROM documents d WHERE json_extract(d.metadata,'$.session_id')=? "
+        "AND json_extract(d.metadata,'$.persona_id')=? "
+        "AND json_type(d.metadata,'$.dream_event') IS NOT NULL"
+    )
+    args = [origin, persona]
+    if receipts:
+        orphan += (
+            " AND NOT EXISTS (SELECT 1 FROM livingmemory_event_merges b "
+            "WHERE b.request=json_extract(d.metadata,'$.dream_event') AND b.scope=?)"
+        )
+        args.append(scope)
+    if db.execute(orphan + " LIMIT 1", args).fetchone():
+        return {"status": "maintenance"}, None
+    if (
+        receipts
+        and db.execute(
+            "SELECT 1 FROM livingmemory_event_merges WHERE scope=? AND request=?",
+            (scope, atoms._digest([origin, persona, request_id])),
+        ).fetchone()
+    ):
+        return {"status": "done"}, None
+
+    installed = organize_store.installed(db.execute(organize_store.TABLES))
+    clause, params = plugin_origin_sql("d.metadata", origin)
+    candidates = db.execute(
+        f"""SELECT d.id FROM documents d INDEXED BY idx_doc_create_time WHERE {clause}
+            AND json_extract(d.metadata,'$.session_id')=?
+            AND json_extract(d.metadata,'$.persona_id')=?
+            AND json_type(d.metadata,'$.dream_restored') IS NULL
+            AND json_type(d.metadata,'$.dream_event') IS NULL
+            ORDER BY COALESCE(CAST(json_extract(d.metadata, '$.create_time') AS REAL), 0), d.id""",
+        (*params, origin, persona),
+    )
+    current = {}
+    while len(current) < 20 and (rows := candidates.fetchmany(20)):
+        page = atoms.parents(db, [row[0] for row in rows], origin, persona)
+        for key, parent in page.items():
+            # Complete coverage requires space for a second source and each
+            # indivisible fact. Separate short parts may still span many entries.
+            if (
+                _usable(db, parent, installed)
+                and len(parent.facts) < 256
+                and all(
+                    len(_compact_injection_text(f.content, ()))
+                    <= _MAX_INJECTION_ENTRY_CHARS
+                    for f in parent.facts
+                )
+            ):
+                current[key] = parent
+                if len(current) == 20:
+                    break
+    if len(current) < 11:
+        return {"status": "few", "count": len(current)}, None
+    return {"status": "ready", **_items(*_ordered(scope, current))}, atoms.earliest(
+        current
+    )
 
 
 def _identities(metas):

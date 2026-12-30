@@ -625,6 +625,7 @@ class PluginInitializer(
             self.memory_engine,
             self.memory_processor,
             self.config_manager,
+            conversation_store=conversation_store,
         )
 
     async def _init_index_and_scheduling(self, storage: dict[str, Any]) -> None:

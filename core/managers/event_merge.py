@@ -7,8 +7,11 @@ a plugin:atom-events grant is NOT permission to write indexed memories.
 from __future__ import annotations
 
 import asyncio
+import math
 from copy import deepcopy
+from datetime import datetime
 from functools import partial
+from pathlib import Path
 
 from astrbot.api import logger
 
@@ -294,6 +297,67 @@ class OfflineEvents:
             )
 
         return await self._run(read)
+
+    async def dream_preview(
+        self, *, now: datetime, startup: bool = False, expected: str | None = None
+    ):
+        """Check once on an isolated host. Neither a reservation nor a scheduler."""
+        if (
+            not isinstance(now, datetime)
+            or now.utcoffset() is None
+            or type(startup) is not bool
+            or (expected is not None and type(expected) is not str)
+        ):
+            raise ValueError(
+                "Expected local, timezone-aware time and a valid preview request"
+            )
+
+        async def read():
+            if now.hour < 3 or (now.hour >= 5 and not startup):
+                return {"status": "outside"}
+            store = self._manager.conversation_store
+            if store is None:
+                return {"status": "unknown"}
+            origin, persona = self._scope
+            first = await store.activity_times(origin)
+            as_of = now.timestamp()
+            if not first or not all(
+                type(t) in (float, int) and math.isfinite(t) and 0 < t <= as_of
+                for t in first
+            ):
+                return {"status": "unknown"}
+            if as_of - max(first) < 3 * 3600:
+                return {"status": "busy"}
+
+            request_id = "dream-" + now.date().isoformat()
+
+            async def still_idle():
+                return (
+                    await store.activity_times(origin) == first
+                    and self._manager.conversation_store is store
+                )
+
+            try:
+                page = await atoms.guarded_read(
+                    self._engine,
+                    Path(self._engine.db_path).resolve().as_uri() + "?mode=ro",
+                    lambda db: events.dream_preview(db, origin, persona, request_id),
+                    still_idle,
+                )
+            except PermissionError:
+                return {"status": "changed"}
+            if page["status"] != "ready":
+                return page
+            ticket = atoms._digest(
+                [origin, persona, request_id, first, page["revision"]]
+            )
+            if expected is not None and expected != ticket:
+                return {"status": "changed"}
+            return {**page, "request_id": request_id, "ticket": ticket}
+
+        result = await self._run(read)
+        self._check()
+        return result
 
     async def merge(self, ids, revision, request_id, groups):
         keys = _inputs(self._engine, ids, *self._scope)

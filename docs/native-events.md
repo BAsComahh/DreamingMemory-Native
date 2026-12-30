@@ -40,6 +40,34 @@ assert undo["undone"] and not undo.get("cleanup_pending")
 
 一次选择 2–20 篇同一私聊和人格的来源，开启图记忆及原子。只在当前有效事实中分组。每篇只要参与整理，就要有跨篇事件且有效原子完整覆盖一次。无关的连续片段单列，未选文档不动。每批最多 20 个输出，使用宿主的单条注入长度限制。没有外部正文写入或二次摘要。已参与公开分组的来源不混用。
 
+## 本地增量预览
+
+同一独占实例里，可以先让宿主查一次哪些记忆可供整理。此实验只读，未注册系统计划、开机钩子、聊天入口或模型调用。
+
+```python
+from datetime import datetime
+
+async def review_once(events, *, startup=False):
+    return await events.dream_preview(now=datetime.now().astimezone(), startup=startup)
+
+async def confirm(events, page, reviewed_groups, *, startup=False):
+    # 在同一次离线操作中复核，然后按原接口提交人工核准的计划。
+    checked = await events.dream_preview(
+        now=datetime.now().astimezone(), startup=startup, expected=page["ticket"]
+    )
+    if checked["status"] != "ready":
+        return checked
+    ids = [item["id"] for item in checked["items"]]
+    return await events.merge(
+        ids, checked["revision"], checked["request_id"], reviewed_groups
+    )
+```
+
+- 当地 03:00 至 05:00 前可查。当天错过窗口，只有宿主显式传入 `startup=True` 才会补查。两种情况都要求同一私聊的会话活动和最近落库消息距今满三小时。没有可信的两个时间值时停止。测试时传入的时钟只模拟准入和日期，原子有效期仍由宿主实时时钟判断。
+- 按创建时间和 ID 从早到晚选同一私聊、人格下的 11–20 篇候选。跳过已分组、已合并、已撤销恢复的来源和有单个事实超出注入上限的文档。候选并不保证有适合合并的事件。没有合适的分组就不提交。未选来源和无法拆开的超长原文留在原处。
+- 仅 `ready` 返回正文和复核凭据。`outside`、`unknown`、`busy`、`few` 表示时段、活动证据、空闲时长或数量未达要求。`changed` 须丢弃旧计划。`maintenance` 须检查暂存或清理状态。同一范围和当地日期只复用一个请求号，合并成功或随后撤销均返回 `done`，单纯预览不会消耗当天机会。
+- 复核凭据只用于发现变化，不能作为写入许可或锁。两次调用之间不可有其他写入。宿主的手动 `merge` 入口不会替调用者检查聊天活动。已落库的时间无法证明在线队列为空，也无法阻止另一进程在复核后写入。
+
 ## 生效和回退
 
 - LM 为事件与独立片段各建自己的文档及索引。待切换的条目先以不可召回的归档状态写入。校验索引、版本、归属及有效期成功后，在同一数据库事务内切换状态、转移原子归属并保存回执。原件保留，原有向量和检索索引也会占用磁盘。活跃条数可能增加。
