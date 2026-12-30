@@ -7,6 +7,7 @@ from typing import Any
 
 from astrbot.api import logger
 
+from .. import native_events
 from ..memory_scope import (
     adapter_sql,
     memory_scope_sql,
@@ -163,6 +164,7 @@ class AgenticRecallService(EngineService):
                 [], "invalid_query", message="start_time exceeds end_time"
             )
         scope_filter = merge_memory_scopes(session_id, extra_scopes)
+        origin = session_id if isinstance(session_id, str) and session_id else None
         if target == "current_speaker":
             try:
                 decode_participant_cursor(cursor)
@@ -173,6 +175,7 @@ class AgenticRecallService(EngineService):
                 return await self._agentic_search_by_participant(
                     query=query,
                     k=k,
+                    origin=origin,
                     session_id=scope_filter,
                     persona_id=persona_id,
                     identity_key=identity_key,
@@ -186,6 +189,7 @@ class AgenticRecallService(EngineService):
             return await self._agentic_search_conversation(
                 query=query,
                 k=k,
+                origin=origin,
                 session_id=scope_filter,
                 persona_id=persona_id,
                 start_ts=start_ts,
@@ -226,6 +230,7 @@ class AgenticRecallService(EngineService):
         *,
         query,
         k,
+        origin,
         session_id,
         persona_id,
         start_ts,
@@ -255,6 +260,7 @@ class AgenticRecallService(EngineService):
                     result
                     for result in results
                     if memory_scope_visible(result.metadata, session_id)
+                    and native_events.in_scope(result.metadata, origin, persona_id)
                     and (
                         persona_id is None
                         or result.metadata.get("persona_id") == persona_id
@@ -425,6 +431,7 @@ class AgenticRecallService(EngineService):
         *,
         query: str,
         k: int,
+        origin: str | None,
         session_id: str | list[str] | None,
         persona_id: str | None,
         identity_key: str | None,
@@ -466,6 +473,16 @@ class AgenticRecallService(EngineService):
         if persona_id is not None:
             conditions.append("json_extract(metadata, '$.persona_id') = ?")
             params.append(persona_id)
+        # Filter before LIMIT: an otherwise empty page can still publish the
+        # last scanned document's timestamp and ID as its continuation cursor.
+        if not (origin and origin == session_id and persona_id):
+            conditions.append(
+                "((json_type(metadata, '$.dream_event') IS NULL AND "
+                "json_type(metadata, '$.dream_restored') IS NULL) OR "
+                "(json_extract(metadata, '$.session_id') = ? AND "
+                "json_extract(metadata, '$.persona_id') = ?))"
+            )
+            params.extend([origin, persona_id or None])
         ownership, ownership_params = adapter_sql("metadata")
         conditions.append(ownership)
         params.extend(ownership_params)
@@ -522,6 +539,8 @@ class AgenticRecallService(EngineService):
                 metadata = safe_json_dict(row["metadata"])
                 doc_id = int(row["id"])
                 last_scanned = (participant_time(metadata), doc_id)
+                if not native_events.in_scope(metadata, origin, persona_id):
+                    continue
                 cursors[doc_id] = encode_participant_cursor(*last_scanned)
                 bases[doc_id] = self._participant_basis(
                     metadata, identity_key, identity_candidates
@@ -695,9 +714,25 @@ class AgenticRecallService(EngineService):
     async def _apply_agentic_atom_policy(
         self, results: list[HybridResult]
     ) -> list[HybridResult]:
+        protected = [r for r in results if native_events.managed(r.metadata)]
+        views = {}
+        if protected and self.atom_enabled and self.atom_store is not None:
+            views = await asyncio.to_thread(
+                native_events.transaction,
+                self.db_path,
+                lambda db: {
+                    r.doc_id: native_events.live_view(db, r.doc_id, r.metadata)
+                    for r in protected
+                },
+            )
         grouped = await self._agentic_atom_rows([r.doc_id for r in results])
         filtered = []
         for result in results:
+            if native_events.managed(result.metadata):
+                view = views.get(result.doc_id)
+                if view and view[2] > time.time():
+                    filtered.append(replace(result, content=view[0], metadata=view[1]))
+                continue
             rows = grouped.get(result.doc_id)
             if rows is None and not result.metadata.get("atom_types"):
                 filtered.append(result)
@@ -719,6 +754,15 @@ class AgenticRecallService(EngineService):
     async def resolve_live_facts(
         self, memory_id: int, content: str, metadata: dict[str, Any]
     ) -> list[str] | None:
+        if native_events.managed(metadata):
+            if not self.atom_enabled or self.atom_store is None:
+                return None
+            view = await asyncio.to_thread(
+                native_events.transaction,
+                self.db_path,
+                lambda db: native_events.live_view(db, memory_id, metadata),
+            )
+            return view[1]["key_facts"] if view and view[2] > time.time() else None
         grouped = await self._agentic_atom_rows([memory_id])
         rows = grouped.get(memory_id)
         if rows is None and not metadata.get("atom_types"):

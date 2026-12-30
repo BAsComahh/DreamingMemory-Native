@@ -580,8 +580,20 @@ class AtomStore:
         """Remove FORGOTTEN atoms older than the threshold from FTS. Returns count."""
         cutoff = time.time() - older_than_days * 86400.0
         async with self._connect() as db:
+            # The original row is the identity checked by event undo. Keep
+            # its forgotten state until ownership is back at the source.
+            protected = ""
+            if await db.execute_fetchall(
+                "SELECT 1 FROM sqlite_master WHERE name='livingmemory_event_merges' AND type='table'"
+            ):
+                protected = """ AND NOT EXISTS(
+                    SELECT 1 FROM documents d JOIN livingmemory_event_merges b
+                    ON json_extract(d.metadata,'$.dream_event')=b.request
+                    WHERE d.id=memory_atoms.parent_memory_id AND b.undone=0
+                )"""
             cursor = await db.execute(
-                "SELECT id FROM memory_atoms WHERE status = 'forgotten' AND expires_at < ?",
+                "SELECT id FROM memory_atoms WHERE status = 'forgotten' AND expires_at < ?"
+                + protected,
                 (cutoff,),
             )
             rows = await cursor.fetchall()

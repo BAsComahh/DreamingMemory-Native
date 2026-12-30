@@ -549,12 +549,17 @@ class IndexValidator(IndexVectorRebuildMixin):
         Returns:
             Dict: 重建结果
         """
-        async with self._maintenance_lock:
-            return await self._rebuild_indexes_locked(
-                memory_engine,
-                progress_callback=progress_callback,
-                force_full_vector=force_full_vector,
-            )
+        from ..native_events import RebuildBlocked, rebuilding
+
+        try:
+            async with self._maintenance_lock, rebuilding(memory_engine, self.db_path):
+                return await self._rebuild_indexes_locked(
+                    memory_engine,
+                    progress_callback=progress_callback,
+                    force_full_vector=force_full_vector,
+                )
+        except RebuildBlocked as exc:
+            return {"success": False, "switched": False, "message": str(exc)}
 
     async def _rebuild_indexes_locked(
         self,

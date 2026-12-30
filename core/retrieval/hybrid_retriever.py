@@ -313,6 +313,12 @@ class HybridRetriever:
             截断到 top_k 的融合结果。解析不到提供商或调用失败时按
             原 RRF 排名截断（静默降级）。
         """
+        from ..native_events import managed
+
+        # Reranking runs before live atom filtering. A stored document can
+        # include expired or forgotten text, even after a later restart.
+        if any(managed(safe_json_dict(r.metadata)) for r in fused_results):
+            return fused_results[:k]
         resolver = self.rerank_provider_resolver
         if resolver is None:
             return fused_results[:k]

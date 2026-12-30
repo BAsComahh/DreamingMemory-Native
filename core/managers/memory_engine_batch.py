@@ -10,6 +10,7 @@ import aiosqlite
 from astrbot.api import logger
 
 from ...storage.atom_store import AtomStore
+from .. import native_events
 from ..memory_scope import (
     adapter_sql,
     current_adapter_access,
@@ -62,6 +63,10 @@ class MemoryBatchService(EngineService):
 
         for i in range(0, len(memory_ids), sql_batch_size):
             batch = memory_ids[i : i + sql_batch_size]
+            pinned = await native_events.protected_ids(self.db_connection, batch)
+            batch = [k for k in batch if k not in pinned]
+            if not batch:
+                continue
             placeholders = ",".join("?" * len(batch))
             batch_deleted = 0
 
@@ -189,6 +194,8 @@ class MemoryBatchService(EngineService):
                 )
 
                 for row, metadata in zip(rows, parsed):
+                    if native_events.managed(metadata):
+                        continue
                     if str(metadata.get("status") or "active") != "active":
                         continue
                     create_time = safe_float(metadata.get("create_time"), time.time())
@@ -250,6 +257,8 @@ class MemoryBatchService(EngineService):
         archived_at = time.time()
         for document in documents:
             metadata = safe_json_dict(document.get("metadata"))
+            if native_events.managed(metadata):
+                continue
             if str(metadata.get("status") or "active") == "archived":
                 continue
             metadata.update(audit_metadata)
@@ -307,6 +316,11 @@ class MemoryBatchService(EngineService):
         metadata = safe_json_dict(memory.get("metadata"))
         if str(metadata.get("status") or "active") != "archived":
             return True
+
+        if native_events.managed(metadata):
+            # Generic restore classifies key_facts afresh, including expired
+            # facts. Only the offline batch undo can return them to their owners.
+            return False
 
         # 恢复归档记忆需要重新计算向量；先跟随宿主切换到最新的 Provider 实例。
         self._sync_embedding_provider()
@@ -637,6 +651,10 @@ class MemoryBatchService(EngineService):
         if self.graph_memory_manager is None:
             return {"rebuilt": 0, "skipped": 0}
 
+        async with native_events.rebuilding(self, self.db_path):
+            return await self._rebuild_graph_index(self.graph_memory_manager)
+
+    async def _rebuild_graph_index(self, manager) -> dict[str, int]:
         db_connection = self.db_connection
         if db_connection is None:
             raise RuntimeError("memory database is not initialized")
@@ -693,7 +711,7 @@ class MemoryBatchService(EngineService):
         except (TypeError, ValueError):
             embedding_batch_size = 8
         embedding_batch_size = max(1, min(256, embedding_batch_size))
-        return await self.graph_memory_manager.rebuild_memory_batches(
+        return await manager.rebuild_memory_batches(
             active_memory_batches(), vector_batch_size=embedding_batch_size
         )
 

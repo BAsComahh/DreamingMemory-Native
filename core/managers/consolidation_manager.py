@@ -105,6 +105,12 @@ class MemoryConsolidationManager:
                 logger.error(f"[记忆整合] 运行失败: {e}", exc_info=True)
                 return {"error": str(e)}
 
+    def offline_events(self, *, origin: str, persona: str, local_embedding):
+        """Bind explicit offline host maintenance to one private chat and persona."""
+        from .event_merge import OfflineEvents
+
+        return OfflineEvents(self, origin, persona, local_embedding)
+
     async def merge_selected(self, ids: list[int]) -> dict[str, int]:
         """Merge active records in one conversation and archive the originals."""
         async with self._run_lock:
@@ -249,6 +255,10 @@ class MemoryConsolidationManager:
     async def _consolidate_group(
         self, group: list[dict[str, Any]], cfg: dict[str, Any]
     ) -> dict[str, Any]:
+        from ..native_events import managed
+
+        if any(managed(item["metadata"]) for item in group):
+            raise ValueError("原生事件及其来源不能参与普通整合")
         merged = await self.memory_processor.merge_memories(group)
 
         summary = merged["summary"]

@@ -162,10 +162,39 @@ def _resolve(engine, window, hits, query, fallback, uids, db):
     if not uids:
         return [], None
     states, claimed, protected, links, live = _read(db, uids, window, available(engine))
+    from . import native_events
+
+    expiry = earliest(live)
+    for hit in hits:
+        key = hit["id"]
+        meta = states.get(key, {})
+        if not (native_events.managed(meta) or native_events.managed(hit["metadata"])):
+            continue
+        view = None
+        if (
+            window.bound
+            and available(engine)
+            and meta.get("session_id") == window.origin
+            and meta.get("persona_id") == window.persona
+        ):
+            view = native_events.live_view(db, key, hit["metadata"])
+        if (
+            not view
+            or hit["content"] != view[0]
+            or hit["metadata"].get("retrieved_atom_ids")
+            != view[1]["retrieved_atom_ids"]
+        ):
+            states.pop(key, None)
+            continue
+        hit["metadata"] = view[1]
+        if meta.get("dream_event"):
+            # One native hit, no completion by looking up other document text.
+            hit["source_ids"] = view[1]["consolidated_from"]
+        expiry = min(expiry, view[2]) if expiry is not None else view[2]
     result = _select(
         engine, window, hits, query, fallback, states, claimed, protected, links, live
     )
-    return result, earliest(live)
+    return result, expiry
 
 
 def _select(
@@ -216,7 +245,11 @@ def _select(
                             hit,
                             content="\n".join(dict.fromkeys(f.content for f in facts)),
                             metadata={
-                                **meta,
+                                **(
+                                    hit["metadata"]
+                                    if meta.get("dream_restored")
+                                    else meta
+                                ),
                                 "retrieved_atom_ids": [f.atom_id for f in facts],
                             },
                         ),

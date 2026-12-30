@@ -184,6 +184,13 @@ class DualRouteRetriever:
                     memory.get("metadata") or memory_metadata
                 )
 
+            # Graph-only hits may still name a suspended document. Drop it
+            # before the two routes compete for the last retrieval slot.
+            if (
+                memory_metadata.get("dream_event")
+                and memory_metadata.get("status") != "active"
+            ):
+                continue
             final_score = min(
                 1.0,
                 document_weight * doc_signal

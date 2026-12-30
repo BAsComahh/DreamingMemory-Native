@@ -9,6 +9,7 @@ import aiosqlite
 from astrbot.api import logger
 
 from ...storage.atom_store import AtomStore
+from .. import native_events
 from ..memory_scope import (
     adapter_cache_key,
     adapter_sql,
@@ -91,6 +92,7 @@ class MemoryRecallService(EngineService):
                 query,
                 k,
                 scope_filter,
+                session_id if isinstance(session_id, str) else None,
                 persona_id,
                 channel_scopes,
                 recorder,
@@ -142,6 +144,7 @@ class MemoryRecallService(EngineService):
         query: str,
         k: int,
         scope_filter: str | list[str] | None,
+        origin: str | None,
         persona_id: str | None,
         channel_scopes: list[str],
         recorder,
@@ -153,7 +156,7 @@ class MemoryRecallService(EngineService):
         trace_active = trace is not None and recorder is not None
         cache = self.recall_cache
         cache_key = (
-            self._search_cache_key(query, k, scope_filter, persona_id)
+            (self._search_cache_key(query, k, scope_filter, persona_id), origin)
             if cache.active
             else None
         )
@@ -163,7 +166,9 @@ class MemoryRecallService(EngineService):
                 trace.cache_hit = True
                 recorder.route(trace, "cache", candidates=len(cached_results))
             atom_before = len(cached_results)
-            cached_results = await self._apply_atom_policy(cached_results)
+            cached_results = await self._apply_atom_policy(
+                cached_results, origin, persona_id
+            )
             if trace_active:
                 self._note_atom_filter(trace, atom_before, len(cached_results))
             if track_access:
@@ -296,7 +301,7 @@ class MemoryRecallService(EngineService):
                 results.sort(key=lambda result: result.final_score, reverse=True)
 
         atom_before = len(results)
-        results = await self._apply_atom_policy(results)
+        results = await self._apply_atom_policy(results, origin, persona_id)
         if trace_active:
             self._note_atom_filter(trace, atom_before, len(results))
         policy_before = len(results)
@@ -313,7 +318,7 @@ class MemoryRecallService(EngineService):
             self._record_filter_summary(trace, rejected, policy_before, len(results))
         before = len(results)
         results = await self._merge_recent_memories(
-            results, k, scope_filter, persona_id
+            results, k, scope_filter, persona_id, origin=origin
         )
         if trace is not None and recorder is not None and len(results) > before:
             trace.notes.append(f"recent_filled:{len(results) - before}")
@@ -426,12 +431,20 @@ class MemoryRecallService(EngineService):
         recorder.commit(trace)
 
     async def _apply_atom_policy(
-        self, results: list[HybridResult]
+        self, results: list[HybridResult], origin=None, persona_id=None
     ) -> list[HybridResult]:
         """Use live atom content when automatic atom recall is enabled."""
-        if not results or not self.atom_enabled or self.atom_store is None:
+        if not results:
             return results
-        return await self._apply_agentic_atom_policy(results)
+        if not self.atom_enabled or self.atom_store is None:
+            return [r for r in results if not native_events.managed(r.metadata)]
+        return await self._apply_agentic_atom_policy(
+            [
+                r
+                for r in results
+                if native_events.in_scope(r.metadata, origin, persona_id)
+            ]
+        )
 
     def _normalize_cache_query(self, query: str) -> str:
         return " ".join(query.casefold().split())
@@ -636,7 +649,9 @@ class MemoryRecallService(EngineService):
             metadata=metadata,
             score_breakdown={"previous_turn": 1.0},
         )
-        return await self._apply_atom_policy(self._filter_by_retrieval_policy([hit]))
+        return await self._apply_atom_policy(
+            self._filter_by_retrieval_policy([hit]), scope, persona_id
+        )
 
     async def _get_recent_memory_results(
         self,
@@ -722,6 +737,8 @@ class MemoryRecallService(EngineService):
         k: int,
         session_id: str | list[str] | None,
         persona_id: str | None,
+        *,
+        origin: str | None = None,
     ) -> list[HybridResult]:
         """仅在相关性结果不足 k 条时用近期记忆补位。
 
@@ -746,7 +763,9 @@ class MemoryRecallService(EngineService):
         )
         selected_ids = {row.doc_id for row in results}
         fillers = await self._apply_atom_policy(
-            [row for row in recent if row.doc_id not in selected_ids]
+            [row for row in recent if row.doc_id not in selected_ids],
+            origin,
+            persona_id,
         )
         return results + fillers[: k - len(results)]
 

@@ -11,6 +11,7 @@ import aiosqlite
 from astrbot.api import logger
 
 from ...storage.atom_store import AtomStore
+from .. import native_events
 from ..memory_scope import (
     current_adapter_access,
     infer_adapter_id,
@@ -324,6 +325,8 @@ class MemoryCrudService(EngineService):
 
         # 解析 metadata（可能是JSON字符串）
         current_metadata = safe_json_dict(memory.get("metadata", {}))
+        if native_events.managed(current_metadata):
+            return False
 
         # 处理内容更新 (需要重建所有索引)
         if "content" in updates:
@@ -441,6 +444,8 @@ class MemoryCrudService(EngineService):
             raise ValueError("记忆内容不能为空")
 
         current_metadata = safe_json_dict(current.get("metadata"))
+        if native_events.managed(current_metadata):
+            raise ValueError("请先撤销原生事件，再替换记忆")
         source_messages = await self.get_memory_source(memory_id)
         replacement_metadata = current_metadata.copy()
         replacement_metadata.update(metadata or {})
@@ -532,6 +537,8 @@ class MemoryCrudService(EngineService):
         ):
             return False
 
+        if await native_events.protected_ids(self.db_connection, [memory_id]):
+            return False
         # index_writer.delete_memory() 内部已按顺序删除 BM25、向量索引和 documents 表
         if self.index_writer is None:
             logger.error("索引写入器未初始化")
@@ -607,6 +614,8 @@ class MemoryCrudService(EngineService):
                 if not previous:
                     continue
                 meta = safe_json_dict(previous["metadata"])
+                if native_events.managed(meta):
+                    continue
                 if meta.get("superseded_by") is not None or any(
                     meta.get(key) != owner.get(key)
                     for key in ("session_id", "persona_id", "adapter_id")
@@ -668,6 +677,8 @@ class MemoryCrudService(EngineService):
             return None
         metadata = metadata or {}
         current_metadata = safe_json_dict(memory.get("metadata"))
+        if native_events.managed(current_metadata):
+            return None
         current_content = str(memory.get("text") or "")
         merged_content = self._merge_memory_text(current_content, content or "")
         patch: dict[str, Any] = {}

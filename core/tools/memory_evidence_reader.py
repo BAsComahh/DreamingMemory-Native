@@ -4,6 +4,7 @@ import asyncio
 from typing import Any
 
 from ..memory_scope import memory_scope_visible, merge_memory_scopes
+from ..native_events import in_scope
 
 
 async def read_memory_evidence_core(
@@ -28,6 +29,7 @@ async def read_memory_evidence_core(
     scope_filter = merge_memory_scopes(recall_session_id, extra_scopes)
     if (
         not memory_scope_visible(metadata, scope_filter)
+        or not in_scope(metadata, recall_session_id, recall_persona_id)
         or (
             recall_persona_id is not None
             and metadata.get("persona_id") != recall_persona_id

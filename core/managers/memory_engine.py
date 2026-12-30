@@ -174,6 +174,9 @@ class MemoryEngine:
         self.profile_manager: ProfileManager | None = None
         self.db_connection = None
         self._db_write_lock = asyncio.Lock()
+        self._event_session: Any | None = None
+        self._event_rebuilds = 0
+        self._events_stopping = False
         self.recall_cache = RecallCache(
             enabled=bool(self.config.get("search_cache_enabled", True)),
             ttl=float(self.config.get("search_cache_ttl_seconds", 45.0)),
@@ -247,6 +250,10 @@ class MemoryEngine:
         启动时注入的实例因此可能属于已终止的 Provider，继续使用会一直带着旧
         Key 报错，只有重载插件才恢复。解析本身是字典查找，调用开销可忽略。
         """
+        session = getattr(self, "_event_session", None)
+        if session is not None:
+            session.check_host()
+            return
         resolver = getattr(self, "embedding_provider_resolver", None)
         if resolver is None:
             return
@@ -371,6 +378,9 @@ class MemoryEngine:
 
     async def close(self):
         """关闭数据库连接和清理资源"""
+        self._events_stopping = True
+        if self._event_session is not None:
+            await self._event_session.close()
         if self.atom_lifecycle_manager is not None:
             await self.atom_lifecycle_manager.stop()
         if self._pending_tasks:
