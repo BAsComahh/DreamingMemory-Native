@@ -248,6 +248,8 @@ class MemoryCrudService(EngineService):
         except asyncio.CancelledError:
             raise
         except Exception:
+            if full_metadata.get("dream_stage"):
+                raise
             logger.error(
                 f"[MemoryEngine] 图记忆索引失败 (memory_id={doc_id})",
                 exc_info=True,

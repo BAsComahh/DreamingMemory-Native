@@ -93,8 +93,20 @@ class GraphMemoryManager:
             await self.graph_vector_retriever.delete_entries(
                 source_memory_id, removed_vector_doc_ids
             )
+        vector_entries = [
+            (entry.content, dict(entry.metadata)) for entry in extracted.entries
+        ]
+        if metadata and metadata.get("dream_stage"):
+            # Legacy graph entries repeat the entire event after every fact.
+            # SQL retains its nodes and edges. Embed the ordered evidence once,
+            # including facts beyond the graph extractor's node limit.
+            body = " ".join(content.split())
+            vector_entries = [
+                (body, {**meta, "dream_stage": metadata["dream_stage"]})
+                for _, meta in vector_entries
+            ]
         vector_doc_id = await self.graph_vector_retriever.add_memory_entries(
-            [(entry.content, dict(entry.metadata)) for entry in extracted.entries]
+            vector_entries
         )
         await self.graph_store.update_entry_vector_doc_ids(
             {entry_ids[0]: vector_doc_id}

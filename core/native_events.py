@@ -72,9 +72,22 @@ class RebuildBlocked(RuntimeError):
     """A rebuild would discard the suspended documents needed by undo."""
 
 
+def pending(db, scope=None):
+    return bool(
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='livingmemory_event_stages'"
+        ).fetchone()
+        and db.execute(
+            "SELECT 1 FROM livingmemory_event_stages WHERE ? IS NULL OR scope=? LIMIT 1",
+            (scope, scope),
+        ).fetchone()
+    )
+
+
 def _in_use(db):
     return (
-        _exists(db)
+        pending(db)
+        or _exists(db)
         and db.execute(
             "SELECT 1 FROM livingmemory_event_merges WHERE undone=0 "
             "OR json_type(manifest, '$.cleanup') IS NOT NULL LIMIT 1"
@@ -105,22 +118,31 @@ async def rebuilding(engine, path):
 
 async def protected_ids(db, ids):
     """Exclude active sources and outputs before destructive legacy operations."""
-    if (
-        db is None
-        or not ids
-        or not await db.execute_fetchall(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='livingmemory_event_merges'"
-        )
-    ):
+    if db is None or not ids:
         return set()
     slots = ",".join("?" for _ in ids)
+    staged = set()
+    if await db.execute_fetchall(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='livingmemory_event_stages'"
+    ):
+        staged = {
+            int(r[0])
+            for r in await db.execute_fetchall(
+                f"SELECT memory_id FROM livingmemory_event_stages WHERE memory_id IN ({slots})",
+                tuple(ids),
+            )
+        }
+    if not await db.execute_fetchall(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='livingmemory_event_merges'"
+    ):
+        return staged
     rows = await db.execute_fetchall(
         f"SELECT d.id FROM documents d JOIN livingmemory_event_merges b "
         f"ON b.request=json_extract(d.metadata,'$.dream_event') "
         f"WHERE d.id IN ({slots}) AND (b.undone=0 OR json_type(b.manifest,'$.cleanup') IS NOT NULL)",
         tuple(ids),
     )
-    return {int(r[0]) for r in rows}
+    return staged | {int(r[0]) for r in rows}
 
 
 def receipt(row):
@@ -201,6 +223,8 @@ def dream_preview(
     """Count eligible parents, not fragments. Never sample other scopes to fill a page."""
     scope = atoms.atom_scope(origin, persona)
     receipts = _exists(db)
+    if pending(db, scope):
+        return {"status": "maintenance"}, None
     if (
         receipts
         and db.execute(
@@ -242,6 +266,8 @@ def dream_preview(
         if prior:
             return {"status": prior}, None
     seen = dreaming.seen_reader(db, scope) if automatic else None
+    budget = dreaming.PageBudget() if automatic else None
+    unseen = False
     bridges = deque(maxlen=2)
     count = 0
     installed = organize_store.installed(db.execute(organize_store.TABLES))
@@ -255,9 +281,10 @@ def dream_preview(
             ORDER BY COALESCE(CAST(json_extract(d.metadata, '$.create_time') AS REAL), 0), d.id""",
         (*params, origin, persona),
     )
-    current = {}
+    current = budget.current if budget else {}
     while len(current) < 20 and (rows := candidates.fetchmany(20)):
         page = atoms.parents(db, [row[0] for row in rows], origin, persona)
+        reviewed = seen(page) if seen else set()
         for key, parent in page.items():
             # Complete coverage requires space for a second source and each
             # indivisible fact. Separate short parts may still span many entries.
@@ -271,24 +298,31 @@ def dream_preview(
                 )
             ):
                 count += 1
-                if seen and seen(parent):
+                if key in reviewed:
                     bridges.append((key, parent))
                     continue
-                current[key] = parent
+                unseen = True
+                if budget:
+                    budget.offer(key, parent)
+                else:
+                    current[key] = parent
                 if len(current) == 20:
                     break
     if count < 11:
         return {"status": "few", "count": count}, None
-    if not current:
+    if not unseen:
         return {"status": "unchanged"}, None
     # Keep a short connection to previously reviewed material. Old sources
     # alone cannot form an event and never displace an unseen source.
-    if len(current) >= 11:
-        bridges.clear()
-    current.update(bridges)
+    if budget and len(current) < 11:
+        for key, parent in bridges:
+            budget.offer(key, parent, reviewed=True)
+    if len(current) < 2:
+        return {"status": "few", "count": len(current)}, None
     page = {"status": "ready", **_items(*_ordered(scope, current))}
-    if automatic:
-        page["reviewed"] = [k for k, _ in bridges]
+    if budget:
+        page["reviewed"] = budget.reviewed
+        budget.check(page)
         page["review_keys"] = [dreaming.review_key(p) for p in current.values()]
     return page, atoms.earliest(current)
 
@@ -491,6 +525,8 @@ def _live(db, key, meta):
 
 
 def live_view(db, key, meta):
+    from datetime import date
+
     try:
         rows = _live(db, key, meta)
     except (ValueError, TypeError, KeyError):
@@ -501,22 +537,39 @@ def live_view(db, key, meta):
     visible = {k: meta[k] for k in _HIT_FIELDS if k in meta}
     if meta.get("dream_event"):
         visible["consolidated_from"] = list(dict.fromkeys(owners))
-    elif isinstance(topics := metas[0].get("topics"), list):
-        # Restore a label only when a surviving sentence still says it.
-        visible["topics"] = [
-            tag
-            for tag in topics
-            if isinstance(tag, str)
-            and tag.strip()
-            and any(tag in body for body in contents)
-        ]
-    tags = list(dict.fromkeys(tag for m in metas for tag in m.get("time_tags") or ()))
+        # A parent spanning several days cannot date any individual fact.
+        # Keep provenance aligned with the *surviving* atoms, never with the
+        # published summary, which may also cover forgotten facts.
+        sources = []
+        for aid, owner, parent in zip(ids, owners, metas, strict=True):
+            tags = parent.get("time_tags") or ()
+            day = None
+            if len(tags) == 1 and len(tags[0]) == 10:
+                try:
+                    if date.fromisoformat(tags[0]).isoformat() == tags[0]:
+                        day = tags[0]
+                except ValueError:
+                    pass
+            sources.append({"atom_id": aid, "source_id": owner, "date": day})
+        visible["fact_sources"] = sources
+        live_tags = list(dict.fromkeys(s["date"] for s in sources if s["date"]))
+    else:
+        live_tags = list(dict.fromkeys(metas[0].get("time_tags") or ()))
+        if isinstance(topics := metas[0].get("topics"), list):
+            # Restore a label only when a surviving sentence still says it.
+            visible["topics"] = [
+                tag
+                for tag in topics
+                if isinstance(tag, str)
+                and tag.strip()
+                and any(tag in body for body in contents)
+            ]
     return (
         "\n".join(dict.fromkeys(contents)),
         {
             **visible,
             "participant_identities": _identities(metas),
-            "time_tags": tags,
+            "time_tags": live_tags,
             "key_facts": list(contents),
             "retrieved_atom_ids": list(ids),
         },
@@ -559,6 +612,7 @@ def activate(db, args, request, fingerprint, staged):
         ):
             raise ValueError("Changed staged event")
         meta["status"] = "active"
+        meta.pop("dream_stage", None)
         outputs.append(_save(db, key, uid, meta))
         for old, aid in refs:
             row = db.execute("SELECT * FROM memory_atoms WHERE id=?", (aid,)).fetchone()

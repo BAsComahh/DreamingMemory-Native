@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import json
+from collections import deque
 
 from . import organize_atoms as atoms
+from .utils.formatting import _MAX_INJECTION_ENTRY_CHARS, _compact_injection_text
+
+_MAX_PROMPT_BYTES = 32 * 1024
+_MAX_REFERENCES = 256
+_MAX_OUTPUTS = 20
 
 
 class Changed(Exception):
@@ -55,16 +61,20 @@ def seen_reader(db, scope):
     if not db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='livingmemory_dream_seen'"
     ).fetchone():
-        return lambda p: False
+        return lambda page: set()
 
-    def seen(p):
-        return (
-            db.execute(
-                "SELECT 1 FROM livingmemory_dream_seen WHERE scope=? AND version=?",
-                (scope, review_key(p)),
-            ).fetchone()
-            is not None
-        )
+    def seen(page):
+        versions = {review_key(p): key for key, p in page.items()}
+        if not versions:
+            return set()
+        marks = ",".join("?" for _ in versions)
+        return {
+            versions[row[0]]
+            for row in db.execute(
+                f"SELECT version FROM livingmemory_dream_seen WHERE scope=? AND version IN ({marks})",
+                (scope, *versions),
+            )
+        }
 
     return seen
 
@@ -96,20 +106,118 @@ _INSTRUCTION = (
 )
 
 
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _document(item, reviewed):
+    return {
+        "parts": item["parts"],
+        "time_tags": item["time_tags"],
+        "reviewed": reviewed,
+    }
+
+
 def prompt(page):
-    docs = [
-        {
-            "parts": p["parts"],
-            "time_tags": p["time_tags"],
-            "reviewed": p["id"] in page["reviewed"],
-        }
-        for p in page["items"]
+    docs = [_document(p, p["id"] in page["reviewed"]) for p in page["items"]]
+    return _json({"instruction": _INSTRUCTION, "documents": docs})
+
+
+def _chunks(lengths):
+    """Minimum contiguous outputs for each prefix (including the empty prefix)."""
+    counts = [0]
+    width = 0
+    for size in lengths:
+        if not width or width + 1 + size > _MAX_INJECTION_ENTRY_CHARS:
+            counts.append(counts[-1] + 1)
+            width = size
+        else:
+            counts.append(counts[-1])
+            width += 1 + size
+    return counts
+
+
+def _anchors(parent):
+    # Removing a single linked fact splits a source into two independent runs.
+    widths = [len(_compact_injection_text(f.content, ())) for f in parent.facts]
+    left, right = _chunks(widths), _chunks(reversed(widths))
+    return [
+        (f.content, widths[i], left[i] + right[-i - 2])
+        for i, f in enumerate(parent.facts)
+        if left[i] + right[-i - 2] < _MAX_OUTPUTS
+        and widths[i] + 2 <= _MAX_INJECTION_ENTRY_CHARS
     ]
-    return json.dumps(
-        {"instruction": _INSTRUCTION, "documents": docs},
-        ensure_ascii=False,
-        separators=(",", ":"),
+
+
+def _can_link(first, second):
+    return any(
+        a != b and x + y + 1 <= _MAX_INJECTION_ENTRY_CHARS and i + j < _MAX_OUTPUTS
+        for a, x, i in first
+        for b, y, j in second
     )
+
+
+class PageBudget:
+    """Reserve a publishable cross-source pair before filling remaining space."""
+
+    def __init__(self):
+        # Charge one comma per document, except for the first.
+        self.remaining = _MAX_PROMPT_BYTES - len(prompt({"items": []}).encode()) + 1
+        self.refs = _MAX_REFERENCES
+        self.current = {}
+        self.reviewed = []
+        self.waiting = deque(maxlen=20)
+
+    def _take(self, key, parent, size, reviewed):
+        if (
+            len(self.current) < 20
+            and size <= self.remaining
+            and len(parent.facts) <= self.refs
+        ):
+            self.current[key] = parent
+            self.remaining -= size
+            self.refs -= len(parent.facts)
+            if reviewed:
+                self.reviewed.append(key)
+
+    def offer(self, key, parent, *, reviewed=False):
+        if len(self.current) == 20 or len(parent.facts) > self.refs:
+            return
+        try:
+            size = len(_json(_document(parent.item(key), reviewed)).encode()) + 1
+        except UnicodeEncodeError:
+            return
+        if size > self.remaining or not (anchors := _anchors(parent)):
+            return
+        if self.current:
+            self._take(key, parent, size, reviewed)
+            return
+        # A large first document must not pin every future day to a singleton.
+        # Keep at most one lookback page while looking for the first viable pair.
+        for k, p, cost, options in self.waiting:
+            if (
+                size + cost <= self.remaining
+                and len(parent.facts) + len(p.facts) <= self.refs
+                and _can_link(options, anchors)
+            ):
+                self._take(k, p, cost, False)
+                self._take(key, parent, size, reviewed)
+                for other, source, charge, _ in self.waiting:
+                    if other != k:
+                        self._take(other, source, charge, False)
+                self.waiting.clear()
+                return
+        if not reviewed:
+            self.waiting.append((key, parent, size, anchors))
+
+    def check(self, page):
+        """Check the exact payload before admission, independently of estimated costs."""
+        if (
+            not 2 <= len(page["items"]) <= 20
+            or sum(len(p["parts"]) for p in page["items"]) > _MAX_REFERENCES
+            or len(prompt(page).encode()) > _MAX_PROMPT_BYTES
+        ):
+            raise ValueError("Planner input exceeds the page budget")
 
 
 def _unique(pairs):
@@ -134,6 +242,8 @@ def compile_groups(page, raw):
         for n, p in enumerate(page["items"], 1)
         for j in range(len(p["parts"]))
     }
+    if len(labels) > _MAX_REFERENCES:
+        raise ValueError("Too many references")
     used = set()
     touched = set()
     groups = []
@@ -152,10 +262,28 @@ def compile_groups(page, raw):
             raise ValueError("An event needs distinct sources and new material")
         touched.update(sources)
         groups.append([None, refs])
+    leftovers = []
     for p in page["items"]:
         key = p["id"]
         if key in touched:
             for j in range(len(p["parts"])):
                 if (key, j) not in used:
-                    groups.append(["standalone", [[key, j]]])
+                    leftovers.append((key, j, p["parts"][j]))
+    if len(groups) + len(leftovers) <= _MAX_OUTPUTS:
+        return groups + [["standalone", [[k, j]]] for k, j, _ in leftovers]
+
+    # Only pack if the ordinary one-output-per-leftover plan would overflow.
+    previous = None
+    width = 0
+    for key, j, text in leftovers:
+        size = len(_compact_injection_text(text, ()))
+        if previous != (key, j - 1) or width + 1 + size > _MAX_INJECTION_ENTRY_CHARS:
+            groups.append(["standalone", [[key, j]]])
+            width = size
+        else:
+            groups[-1][1].append([key, j])
+            width += 1 + size
+        previous = (key, j)
+    if len(groups) > _MAX_OUTPUTS:
+        raise ValueError("Too many event outputs")
     return groups

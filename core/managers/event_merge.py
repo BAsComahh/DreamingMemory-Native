@@ -7,6 +7,7 @@ a plugin:atom-events grant is NOT permission to write indexed memories.
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
@@ -19,6 +20,7 @@ from threading import Event
 from astrbot.api import logger
 
 from .. import dreaming
+from .. import event_staging as staging
 from .. import native_events as events
 from .. import organize_atoms as atoms
 from ..faiss_async_persist import get_async_persister
@@ -93,8 +95,118 @@ async def _switch(engine, origin, persona, action, decision=None):
             engine._invalidate_search_cache()
 
 
+def _graph_ids(engine):
+    ids = IndexValidator._get_ids_from_index(
+        engine.graph_vector_db.embedding_storage.index
+    )
+    if ids is None:
+        raise RuntimeError("Cannot verify staged graph index")
+    return ids
+
+
+async def _vector(engine, s):
+    """Match the graph document by both the reservation and the numeric owner."""
+    store = engine.graph_vector_db.document_storage
+    key = s["memory_id"]
+    docs = await store.get_documents(
+        metadata_filters={"dream_stage": s["token"]}, limit=None
+    )
+    owned = (
+        await store.get_documents(
+            metadata_filters={"source_memory_id": key}, limit=None
+        )
+        if key is not None
+        else []
+    )
+    if docs != owned or len(docs) > 1:
+        raise ValueError("Ambiguous staged graph owner")
+    if not docs:
+        return None
+    doc = docs[0]
+    meta = json.loads(doc["metadata"])
+    if (
+        not doc["doc_id"]
+        or meta.get("source_memory_id") != key
+        or meta.get("dream_stage") != s["token"]
+        or atoms.atom_scope(meta.get("session_id"), meta.get("persona_id"))
+        != s["scope"]
+        or atoms._digest(meta.get("canonical_summary")) != s["body"]
+        or doc["text"] != " ".join(meta["canonical_summary"].split())
+    ):
+        raise ValueError("Changed staged graph document")
+    return [int(doc["id"]), doc["doc_id"]]
+
+
+async def _recover(engine, origin, persona, request=None):
+    scope = atoms.atom_scope(origin, persona)
+    stages = await asyncio.to_thread(
+        events.transaction,
+        engine.db_path,
+        partial(staging.intents, scope=scope, request=request),
+    )
+    graph = engine.graph_memory_manager
+    for s in stages:
+        vector = await _vector(engine, s)
+        check = partial(staging.checkpoint, stage=s, extractor=graph.graph_extractor)
+        async with engine._db_write_lock:
+            saved, present, linked = await asyncio.to_thread(
+                events.transaction,
+                engine.db_path,
+                partial(check, vector=vector),
+                write=True,
+            )
+        key = s["memory_id"]
+        if saved and not vector:
+            # A numeric id can be reused. Do not remove an unidentified vector.
+            if await engine.graph_vector_db.document_storage.get_documents(
+                metadata_filters={}, ids=[saved[0]], limit=1
+            ) or saved[0] in _graph_ids(engine):
+                raise RuntimeError("Unidentified graph vector after interruption")
+        if vector:
+            if vector[0] in _graph_ids(engine):
+                await engine.graph_vector_db.embedding_storage.delete([vector[0]])
+            await _persist(engine)
+            if vector[0] in _graph_ids(engine):
+                raise RuntimeError("Staged graph vector remains")
+            await engine.graph_vector_db.document_storage.delete_document_by_doc_id(
+                vector[1]
+            )
+            if await _vector(engine, s):
+                raise RuntimeError("Graph document remains")
+        if linked:
+            await graph.graph_store.delete_memory(key)
+            # Never discard the primary identity while any graph rows survive.
+            _, present, remaining = await asyncio.to_thread(
+                events.transaction, engine.db_path, partial(check, vector=None)
+            )
+            if remaining:
+                raise RuntimeError("Staged graph entries remain")
+        if present:
+            if not await engine.bm25_retriever.delete_document(key):
+                raise RuntimeError("Staged full text deletion failed")
+            if key in await _persist(engine):
+                await engine.faiss_db.embedding_storage.delete([key])
+            if key in await _persist(engine):
+                raise RuntimeError("Staged main vector remains")
+            await engine.faiss_db.document_storage.delete_document_by_doc_id(s["uid"])
+
+        async def complete():
+            current = await _vector(engine, s)
+
+            def finish(db, indexed):
+                if key in indexed or (saved and saved[0] in _graph_ids(engine)):
+                    raise RuntimeError("Staged vectors remain")
+                check(db, vector=current, finish=True)
+
+            await _switch(engine, origin, persona, finish)
+
+        await complete()
+    return {"status": "recovered" if stages else "clean", "cleared": len(stages)}
+
+
 async def _publish(engine, args, request, fingerprint, decision=None):
     _, _, _, origin, persona = args
+    scope = atoms.atom_scope(origin, persona)
 
     def prepare(db):
         prior = events.lookup(db, request, fingerprint)
@@ -102,19 +214,24 @@ async def _publish(engine, args, request, fingerprint, decision=None):
             return prior, []
         events.ensure_fresh(db, request)
         try:
-            return None, events.plan(db, *args)
+            plans = events.plan(db, *args)
         except ValueError:
             if decision:
                 raise dreaming.Rejected from None
             raise
 
-    prior, plans = await asyncio.to_thread(events.transaction, engine.db_path, prepare)
+        staging.reserve(db, request, scope, plans)
+        return None, plans
+
+    async with engine._db_write_lock:
+        prior, plans = await asyncio.to_thread(
+            events.transaction, engine.db_path, prepare, write=True
+        )
     if prior:
         return prior
     staged = []
     try:
         for _, meta in plans:
-            meta["dream_event"] = request
             # add_memory(atoms=None) would classify the old sentences anew
             # and reset their TTL. No new atom may exist before the switch.
             key = await engine.add_memory(
@@ -131,24 +248,29 @@ async def _publish(engine, args, request, fingerprint, decision=None):
                 raise RuntimeError("Missing indexed event")
             staged.append((key, record["doc_id"]))
 
+        intents = partial(staging.intents, scope=scope, request=request)
+        rows = await asyncio.to_thread(events.transaction, engine.db_path, intents)
+        vectors = {s["token"]: await _vector(engine, s) for s in rows}
+
         def activate(db, indexed):
             events.check_indexes(db, indexed, args[0] + [k for k, _ in staged])
+            staging.verify(
+                db,
+                intents(db),
+                staged,
+                vectors,
+                _graph_ids(engine),
+                engine.graph_memory_manager.graph_extractor,
+            )
             return events.activate(db, args, request, fingerprint, staged)
 
         return await _switch(engine, origin, persona, activate, decision)
     except Exception:
-        # A lost receipt after COMMIT must never cause deletion of a live X.
-        # A process interruption may leave inactive rows, never active halves.
-        def discardable(db):
-            if events.lookup(db, request, fingerprint):
-                return []
-            return [k for k, uid in staged if events.is_stage(db, k, uid, request)]
-
-        remove = await asyncio.to_thread(
-            events.transaction, engine.db_path, discardable
-        )
-        for key in remove:
-            await engine.delete_memory(key)
+        # A committed receipt has already consumed all its reservations.
+        try:
+            await _recover(engine, origin, persona, request)
+        except Exception as exc:
+            raise RuntimeError("Event staging cleanup pending; use recover()") from exc
         raise
 
 
@@ -250,7 +372,7 @@ class _Decision:
             or "dream-" + now.date().isoformat() != self.page["request_id"]
             or now.hour < 3
             or (now.hour >= 5 and not self.startup)
-            or now.timestamp() - max(self.page["activity"]) < 3 * 3600
+            or now.timestamp() - max(self.page["activity"].clocks) < 3 * 3600
         ):
             raise dreaming.Changed
         api.check_host()
@@ -365,10 +487,16 @@ class OfflineEvents:
                 except asyncio.CancelledError:
                     if decision:
                         decision.cancelled.set()
-                    try:
-                        await task
-                    except dreaming.Changed:
-                        pass
+                    # Repeated caller cancellation must not unwind a quiet
+                    # fence while its SQLite worker is still committing.
+                    while not task.cancelled():
+                        try:
+                            await asyncio.shield(task)
+                        except asyncio.CancelledError:
+                            continue
+                        except dreaming.Changed:
+                            pass
+                        break
                     raise
 
     async def preview(self, ids):
@@ -409,12 +537,17 @@ class OfflineEvents:
             origin, persona = self._scope
             first = await store.activity_times(origin)
             as_of = now.timestamp()
-            if not first or not all(
-                type(t) in (float, int) and math.isfinite(t) and 0 < t <= as_of
-                for t in first
+            if (
+                not first
+                or type(first.generation) is not int
+                or first.generation <= 0
+                or not all(
+                    type(t) in (float, int) and math.isfinite(t) and 0 < t <= as_of
+                    for t in first.clocks
+                )
             ):
                 return {"status": "unknown"}
-            if as_of - max(first) < 3 * 3600:
+            if as_of - max(first.clocks) < 3 * 3600:
                 return {"status": "busy"}
 
             request_id = "dream-" + now.date().isoformat()
@@ -469,6 +602,22 @@ class OfflineEvents:
             return page
         decision = _Decision(self, page, clock, startup, planner)
         payload = dreaming.prompt(page)
+        # A single event-loop owner per engine. Reserve before awaiting the
+        # daily claim, even when a previous handle was closed across midnight.
+        flights = vars(self._engine).setdefault("_dream_planners", {})
+        scope = decision.scope
+        if scope in flights:
+            return {"status": "inflight"}
+        reservation = object()
+        flights[scope] = reservation
+        task = None
+
+        def release(future):
+            if flights.get(scope) is (reservation if future is None else future):
+                del flights[scope]
+            if future is not None and not future.cancelled():
+                future.exception()
+
         try:
             prior = await self._run(
                 partial(decision.record, claim=True), decision=decision
@@ -480,6 +629,7 @@ class OfflineEvents:
             # A provider may catch cancellation and return a late decision.
             # Wait for readiness separately so that it cannot suppress ours.
             task = asyncio.ensure_future(planner(payload))
+            flights[scope] = task  # Keep a strong reference until actual completion.
             try:
                 done, _ = await asyncio.wait({task}, timeout=60)
                 if not done:
@@ -487,12 +637,6 @@ class OfflineEvents:
                 raw = task.result()
             except asyncio.TimeoutError:
                 return {"status": "timeout"}
-            finally:
-                if not task.done():
-                    task.cancel()
-                    task.add_done_callback(
-                        lambda f: None if f.cancelled() else f.exception()
-                    )
             self._check()
             decision.check()
             checked = await self._page(clock(), startup, page["ticket"], automatic=True)
@@ -518,6 +662,14 @@ class OfflineEvents:
             return {"status": "changed"}
         except dreaming.Rejected:
             return {"status": "rejected"}
+        finally:
+            if task is None or task.done():
+                release(task)
+            else:
+                # Timeout/cancellation rejects the answer. It cannot prove
+                # local completion, much less that a remote service stopped.
+                task.add_done_callback(release)
+                task.cancel()
 
     async def merge(self, ids, revision, request_id, groups):
         keys = _inputs(self._engine, ids, *self._scope)
@@ -532,6 +684,10 @@ class OfflineEvents:
         return await self._run(
             partial(_publish, self._engine, args, request, atoms._digest(args))
         )
+
+    async def recover(self):
+        """Resume verified pre-commit cleanup in this handle's scope only."""
+        return await self._run(partial(_recover, self._engine, *self._scope))
 
     async def undo(self, batch):
         if type(batch) is not int or not 0 < batch < 2**63:
