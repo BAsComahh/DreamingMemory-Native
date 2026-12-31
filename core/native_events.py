@@ -8,11 +8,13 @@ import asyncio
 import json
 import sqlite3
 import time
+from collections import deque
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
 
 from ..storage import organize_store
 from ..storage.sqlite_connection import BUSY_TIMEOUT_MS
+from . import dreaming
 from . import organize_atoms as atoms
 from .memory_scope import adapter_visible, plugin_origin_sql
 from .utils.formatting import _MAX_INJECTION_ENTRY_CHARS, _compact_injection_text
@@ -193,7 +195,9 @@ def _items(current, revision):
     return {"revision": revision, "items": [p.item(k) for k, p in current.items()]}
 
 
-def dream_preview(db, origin, persona, request_id):
+def dream_preview(
+    db, origin, persona, request_id, *, automatic=False, confirming=False
+):
     """Count eligible parents, not fragments. Never sample other scopes to fill a page."""
     scope = atoms.atom_scope(origin, persona)
     receipts = _exists(db)
@@ -222,15 +226,24 @@ def dream_preview(db, origin, persona, request_id):
         args.append(scope)
     if db.execute(orphan + " LIMIT 1", args).fetchone():
         return {"status": "maintenance"}, None
-    if (
-        receipts
-        and db.execute(
-            "SELECT 1 FROM livingmemory_event_merges WHERE scope=? AND request=?",
+    if receipts:
+        row = db.execute(
+            "SELECT batch,manifest,undone FROM livingmemory_event_merges WHERE scope=? AND request=?",
             (scope, atoms._digest([origin, persona, request_id])),
         ).fetchone()
-    ):
-        return {"status": "done"}, None
+        if row:
+            if automatic:
+                prior = receipt({"batch": row[0], "manifest": row[1], "undone": row[2]})
+                return {"status": "done", "receipt": prior}, None
+            return {"status": "done"}, None
 
+    if automatic and not confirming:
+        prior = dreaming.previous(db, scope, request_id)
+        if prior:
+            return {"status": prior}, None
+    seen = dreaming.seen_reader(db, scope) if automatic else None
+    bridges = deque(maxlen=2)
+    count = 0
     installed = organize_store.installed(db.execute(organize_store.TABLES))
     clause, params = plugin_origin_sql("d.metadata", origin)
     candidates = db.execute(
@@ -257,14 +270,26 @@ def dream_preview(db, origin, persona, request_id):
                     for f in parent.facts
                 )
             ):
+                count += 1
+                if seen and seen(parent):
+                    bridges.append((key, parent))
+                    continue
                 current[key] = parent
                 if len(current) == 20:
                     break
-    if len(current) < 11:
-        return {"status": "few", "count": len(current)}, None
-    return {"status": "ready", **_items(*_ordered(scope, current))}, atoms.earliest(
-        current
-    )
+    if count < 11:
+        return {"status": "few", "count": count}, None
+    if not current:
+        return {"status": "unchanged"}, None
+    # Keep a short connection to previously reviewed material. Old sources
+    # alone cannot form an event and never displace an unseen source.
+    if len(current) >= 11:
+        bridges.clear()
+    current.update(bridges)
+    page = {"status": "ready", **_items(*_ordered(scope, current))}
+    if automatic:
+        page["reviewed"] = [k for k, _ in bridges]
+    return page, atoms.earliest(current)
 
 
 def _identities(metas):

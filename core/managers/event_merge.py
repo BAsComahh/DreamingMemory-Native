@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import asyncio
 import math
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime
 from functools import partial
 from pathlib import Path
+from threading import Event
 
 from astrbot.api import logger
 
+from .. import dreaming
 from .. import native_events as events
 from .. import organize_atoms as atoms
 from ..faiss_async_persist import get_async_persister
@@ -64,7 +68,7 @@ async def _persist(engine):
     return ids
 
 
-async def _switch(engine, origin, persona, action):
+async def _switch(engine, origin, persona, action, decision=None):
     # Never expose staged documents before FAISS persistence. Check SQLite
     # ownership once more inside the same transaction that moves the atoms.
     indexed = await _persist(engine)
@@ -72,18 +76,24 @@ async def _switch(engine, origin, persona, action):
     def run(db):
         _require(engine, origin, persona)
         engine._event_session.check_host()
-        return action(db, indexed)
+        if decision:
+            decision.check()
+        result = action(db, indexed)
+        if decision:
+            decision.finish(db)
+        return result
 
     async with engine._db_write_lock:
         try:
-            return await asyncio.to_thread(
-                events.transaction, engine.db_path, run, write=True
-            )
+            async with decision.quiet() if decision else nullcontext():
+                return await asyncio.to_thread(
+                    events.transaction, engine.db_path, run, write=True
+                )
         finally:
             engine._invalidate_search_cache()
 
 
-async def _publish(engine, args, request, fingerprint):
+async def _publish(engine, args, request, fingerprint, decision=None):
     _, _, _, origin, persona = args
 
     def prepare(db):
@@ -91,7 +101,12 @@ async def _publish(engine, args, request, fingerprint):
         if prior:
             return prior, []
         events.ensure_fresh(db, request)
-        return None, events.plan(db, *args)
+        try:
+            return None, events.plan(db, *args)
+        except ValueError:
+            if decision:
+                raise dreaming.Rejected from None
+            raise
 
     prior, plans = await asyncio.to_thread(events.transaction, engine.db_path, prepare)
     if prior:
@@ -120,7 +135,7 @@ async def _publish(engine, args, request, fingerprint):
             events.check_indexes(db, indexed, args[0] + [k for k, _ in staged])
             return events.activate(db, args, request, fingerprint, staged)
 
-        return await _switch(engine, origin, persona, activate)
+        return await _switch(engine, origin, persona, activate, decision)
     except Exception:
         # A lost receipt after COMMIT must never cause deletion of a live X.
         # A process interruption may leave inactive rows, never active halves.
@@ -207,6 +222,69 @@ async def _undo(engine, batch, origin, persona):
         engine._invalidate_search_cache()
 
 
+class _Decision:
+    """One exclusive-host review. No locks are held while waiting for the planner."""
+
+    def __init__(self, api, page, clock, startup):
+        self.api = api
+        self.page = page
+        self.clock = clock
+        self.startup = startup
+        self.scope = atoms.atom_scope(*api._scope)
+        self.store = api._manager.conversation_store
+        self.ids = [item["id"] for item in page["items"]]
+        self.cancelled = Event()
+
+    def check(self):
+        api = self.api
+        now = self.clock()
+        if (
+            self.cancelled.is_set()
+            or api._closed
+            or api._engine._events_stopping
+            or api._engine._event_session is not api
+            or api._manager.conversation_store is not self.store
+            or now.utcoffset() is None
+            or "dream-" + now.date().isoformat() != self.page["request_id"]
+            or now.hour < 3
+            or (now.hour >= 5 and not self.startup)
+            or now.timestamp() - max(self.page["activity"]) < 3 * 3600
+        ):
+            raise dreaming.Changed
+        api.check_host()
+        _require(api._engine, *api._scope)
+
+    @asynccontextmanager
+    async def quiet(self):
+        async with self.store.hold_activity(self.api._scope[0]) as activity:
+            if activity != self.page["activity"]:
+                raise dreaming.Changed
+            self.check()
+            yield
+
+    def finish(self, db):
+        dreaming.finish(db, self.scope, self.page)
+        self.check()
+
+    async def record(self, *, claim):
+        def write(db):
+            self.check()
+            _, revision = events.selection(db, self.ids, *self.api._scope)
+            if revision != self.page["revision"]:
+                raise dreaming.Changed
+            if claim:
+                return dreaming.claim(
+                    db, self.scope, self.page["request_id"], self.page["ticket"]
+                )
+            self.finish(db)
+
+        engine = self.api._engine
+        async with engine._db_write_lock, self.quiet():
+            return await asyncio.to_thread(
+                events.transaction, engine.db_path, write, write=True
+            )
+
+
 class OfflineEvents:
     """Single-use, scoped host handle. Never registered as a plugin service."""
 
@@ -270,7 +348,7 @@ class OfflineEvents:
             if self._engine._event_session is self:
                 self._engine._event_session = None
 
-    async def _run(self, operation):
+    async def _run(self, operation, *, decision=None):
         manager = self._manager
         async with manager._run_lock, manager.write_lock:
             self._check()
@@ -283,7 +361,12 @@ class OfflineEvents:
                 try:
                     return await asyncio.shield(task)
                 except asyncio.CancelledError:
-                    await task
+                    if decision:
+                        decision.cancelled.set()
+                    try:
+                        await task
+                    except dreaming.Changed:
+                        pass
                     raise
 
     async def preview(self, ids):
@@ -302,6 +385,9 @@ class OfflineEvents:
         self, *, now: datetime, startup: bool = False, expected: str | None = None
     ):
         """Check once on an isolated host. Neither a reservation nor a scheduler."""
+        return await self._page(now, startup, expected, automatic=False)
+
+    async def _page(self, now, startup, expected, *, automatic):
         if (
             not isinstance(now, datetime)
             or now.utcoffset() is None
@@ -341,16 +427,25 @@ class OfflineEvents:
                 page = await atoms.guarded_read(
                     self._engine,
                     Path(self._engine.db_path).resolve().as_uri() + "?mode=ro",
-                    lambda db: events.dream_preview(db, origin, persona, request_id),
+                    lambda db: events.dream_preview(
+                        db,
+                        origin,
+                        persona,
+                        request_id,
+                        automatic=automatic,
+                        confirming=expected is not None,
+                    ),
                     still_idle,
                 )
             except PermissionError:
                 return {"status": "changed"}
             if page["status"] != "ready":
                 return page
-            ticket = atoms._digest(
-                [origin, persona, request_id, first, page["revision"]]
-            )
+            identity = [origin, persona, request_id, first, page["revision"]]
+            if automatic:
+                page["activity"] = first
+                identity.append(page["reviewed"])
+            ticket = atoms._digest(identity)
             if expected is not None and expected != ticket:
                 return {"status": "changed"}
             return {**page, "request_id": request_id, "ticket": ticket}
@@ -358,6 +453,71 @@ class OfflineEvents:
         result = await self._run(read)
         self._check()
         return result
+
+    async def dream_once(
+        self, planner: Callable[[str], Awaitable[str]], *, clock, startup=False
+    ):
+        """Consult one trusted local planner at most once per scope and local day."""
+        if getattr(planner, "livingmemory_offline", None) is not True or not callable(
+            planner
+        ):
+            raise PermissionError("Expected an explicitly offline decision provider")
+        page = await self._page(clock(), startup, None, automatic=True)
+        if page["status"] != "ready":
+            return page
+        decision = _Decision(self, page, clock, startup)
+        payload = dreaming.prompt(page)
+        try:
+            prior = await self._run(
+                partial(decision.record, claim=True), decision=decision
+            )
+            if prior:
+                return {"status": prior}
+            self._check()
+            decision.check()
+            if getattr(planner, "livingmemory_offline", None) is not True:
+                raise PermissionError("Offline decision provider changed")
+            # A provider may catch cancellation and return a late decision.
+            # Wait for readiness separately so that it cannot suppress ours.
+            task = asyncio.ensure_future(planner(payload))
+            try:
+                done, _ = await asyncio.wait({task}, timeout=60)
+                if not done:
+                    return {"status": "timeout"}
+                raw = task.result()
+            except asyncio.TimeoutError:
+                return {"status": "timeout"}
+            finally:
+                if not task.done():
+                    task.cancel()
+                    task.add_done_callback(
+                        lambda f: None if f.cancelled() else f.exception()
+                    )
+            self._check()
+            decision.check()
+            checked = await self._page(clock(), startup, page["ticket"], automatic=True)
+            if checked["status"] != "ready":
+                return checked
+            try:
+                groups = dreaming.compile_groups(page, raw)
+            except (ValueError, RecursionError):
+                return {"status": "rejected"}
+            if not groups:
+                await self._run(
+                    partial(decision.record, claim=False), decision=decision
+                )
+                return {"status": "kept"}
+            args = (decision.ids, page["revision"], groups, *self._scope)
+            request = atoms._digest([*self._scope, page["request_id"]])
+            action = partial(
+                _publish, self._engine, args, request, atoms._digest(args), decision
+            )
+            receipt = await self._run(action, decision=decision)
+            return {"status": "merged", "receipt": receipt}
+        except dreaming.Changed:
+            return {"status": "changed"}
+        except dreaming.Rejected:
+            return {"status": "rejected"}
 
     async def merge(self, ids, revision, request_id, groups):
         keys = _inputs(self._engine, ids, *self._scope)
