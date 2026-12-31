@@ -10,8 +10,23 @@ from quart import request
 
 from astrbot.api import logger
 
+from .. import native_events
+
 if TYPE_CHECKING:
     from .utils import PageApiUtils
+
+
+def _memory_id(raw: object) -> int:
+    """Reject lossy conversions such as True or 1.9 pointing at document 1."""
+    if type(raw) is int:
+        key = raw
+    elif type(raw) is str and raw.isascii() and raw.isdecimal():
+        key = int(raw)
+    else:
+        raise ValueError
+    if not 0 < key < 2**63:
+        raise ValueError
+    return key
 
 
 class MemoryHandlerUpdateMixin:
@@ -57,7 +72,7 @@ class MemoryHandlerUpdateMixin:
             raw_memory_id = payload.get("memory_id")
             if raw_memory_id is None:
                 raise TypeError("missing memory_id")
-            memory_id = int(raw_memory_id)
+            memory_id = _memory_id(raw_memory_id)
         except (TypeError, ValueError):
             return self.utils.error("memory_id 必须是整数")
 
@@ -74,6 +89,11 @@ class MemoryHandlerUpdateMixin:
             return self.utils.error("记忆不存在")
 
         current_metadata = self.utils.normalize_metadata(memory.get("metadata"))
+
+        if native_events.managed(current_metadata):
+            return self.utils.error(
+                f"记忆 {memory_id} 是受管记录，不能直接编辑或归档。撤销后仍保留原子状态和有效期。"
+            )
 
         # 内容、主题和关键事实共同决定向量、原子与图数据，必须一次重建。
         if field in {"content", "topics", "key_facts", "structured"}:
@@ -310,26 +330,42 @@ class MemoryHandlerUpdateMixin:
             return self.utils.error("需要提供记忆 ID 列表")
 
         deleted_count = 0
-        failed_count = 0
         failed_ids: list[Any] = []
-
-        valid_ids: list[int] = []
+        valid_ids: dict[int, None] = {}
         for raw_id in memory_ids:
             try:
-                valid_ids.append(int(raw_id))
-            except Exception:
-                failed_count += 1
+                valid_ids[_memory_id(raw_id)] = None
+            except ValueError:
                 failed_ids.append(raw_id)
 
+        total = len(valid_ids) + len(failed_ids)
+        report: dict[str, list[int]] = {}
         if valid_ids:
-            deleted_count = await memory_engine.batch_delete_memories(valid_ids)
+            try:
+                deleted_count = await memory_engine.batch_delete_memories(
+                    list(valid_ids), report=report
+                )
+            except Exception:
+                # Vector and SQL removal can already have taken effect.
+                # Do not retry, leak internal IDs, or claim a known outcome.
+                return self.utils.error(
+                    "批量删除中断，部分记忆可能已删除，请刷新列表核对"
+                )
+
+        # Missing and inaccessible IDs have identical responses. Never expose
+        # their individual IDs or distinguish them using a second lookup.
+        failed_ids.extend(report.get("active_event_ids", ()))
+        failed_ids.extend(report.get("cleanup_pending_ids", ()))
+        failed_count = total - deleted_count
 
         return self.utils.ok(
             {
+                **report,
                 "deleted_count": deleted_count,
                 "failed_count": failed_count,
-                "total": len(memory_ids),
+                "total": total,
                 "failed_ids": failed_ids,
+                "unavailable_count": failed_count - len(failed_ids),
             }
         )
 
@@ -365,11 +401,12 @@ class MemoryHandlerUpdateMixin:
             return self.utils.error(f"批量更新不支持字段: {field}")
 
         updated_count = 0
+        managed_ids: list[int] = []
         failed_ids: list[Any] = []
 
         for raw_id in memory_ids:
             try:
-                memory_id = int(raw_id)
+                memory_id = _memory_id(raw_id)
             except (TypeError, ValueError):
                 failed_ids.append(raw_id)
                 continue
@@ -401,6 +438,12 @@ class MemoryHandlerUpdateMixin:
                 if success:
                     updated_count += 1
                 else:
+                    # Only describe a refusal after a fresh adapter-scoped read.
+                    record = await memory_engine.get_memory_record(memory_id)
+                    if record and native_events.managed(
+                        self.utils.normalize_metadata(record.get("metadata"))
+                    ):
+                        managed_ids.append(memory_id)
                     failed_ids.append(raw_id)
             except Exception:
                 failed_ids.append(raw_id)
@@ -408,6 +451,7 @@ class MemoryHandlerUpdateMixin:
         return self.utils.ok(
             {
                 "updated_count": updated_count,
+                "managed_ids": managed_ids,
                 "failed_count": len(failed_ids),
                 "total": len(memory_ids),
                 "failed_ids": failed_ids,

@@ -11,11 +11,27 @@ import sqlite3
 import time
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import date
 from hashlib import sha256
 from uuid import uuid4
 
 from ..storage import organize_store as store
 from .utils.formatting import _MAX_INJECTION_ENTRY_CHARS, _compact_injection_text
+
+
+def source_day(parent):
+    """Return a single canonical calendar day only, never infer an event date."""
+    tags = parent.get("time_tags")
+    if isinstance(tags, list) and len(tags) == 1 and isinstance(tags[0], str):
+        try:
+            if (
+                len(tags[0]) == 10
+                and date.fromisoformat(tags[0]).isoformat() == tags[0]
+            ):
+                return tags[0]
+        except ValueError:
+            pass
+    return None
 
 
 def _digest(value):

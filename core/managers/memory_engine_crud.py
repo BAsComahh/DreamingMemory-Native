@@ -248,6 +248,8 @@ class MemoryCrudService(EngineService):
         except asyncio.CancelledError:
             raise
         except Exception:
+            if full_metadata.get("dream_stage"):
+                raise
             logger.error(
                 f"[MemoryEngine] 图记忆索引失败 (memory_id={doc_id})",
                 exc_info=True,
@@ -445,7 +447,7 @@ class MemoryCrudService(EngineService):
 
         current_metadata = safe_json_dict(current.get("metadata"))
         if native_events.managed(current_metadata):
-            raise ValueError("请先撤销原生事件，再替换记忆")
+            raise ValueError("受管记忆不能直接替换，撤销后仍保留原子状态和有效期")
         source_messages = await self.get_memory_source(memory_id)
         replacement_metadata = current_metadata.copy()
         replacement_metadata.update(metadata or {})

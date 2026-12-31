@@ -83,7 +83,11 @@ class FakeMemoryEngine:
     async def update_memory(self, memory_id: int, updates: dict):
         return True
 
-    async def batch_delete_memories(self, memory_ids: list[int]):
+    async def batch_delete_memories(self, memory_ids: list[int], *, report=None):
+        if report is not None:
+            report.update(
+                deleted_ids=memory_ids, active_event_ids=[], cleanup_pending_ids=[]
+            )
         return len(memory_ids)
 
     async def close(self):

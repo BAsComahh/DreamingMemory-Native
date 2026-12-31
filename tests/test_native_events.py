@@ -625,7 +625,7 @@ async def test_lost_response_and_reverse_order_undo(case, monkeypatch):
 
     def lost(*a, **kw):
         result = transaction(*a, **kw)
-        if kw.get("write"):
+        if kw.get("write") and isinstance(result, dict) and "batch" in result:
             raise TimeoutError("lost response after commit")
         return result
 
@@ -633,6 +633,7 @@ async def test_lost_response_and_reverse_order_undo(case, monkeypatch):
         patch.setattr(native_events, "transaction", lost)
         with pytest.raises(TimeoutError, match="after commit"):
             await mgr.merge(*args)
+    assert (await mgr.recover())["status"] == "clean"
     first = await mgr.merge(*args)
     assert await active(engine) == set(first["ids"])
     c = await lab.insert(plugin, "The puppet show is at the lake.")

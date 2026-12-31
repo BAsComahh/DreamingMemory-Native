@@ -7,7 +7,14 @@ from pathlib import Path
 
 from ..storage import organize_store as store
 from ..storage.external_api_store import ATOM_SCOPE
-from .organize_atoms import atom_scope, available, earliest, guarded_read, parents
+from .organize_atoms import (
+    atom_scope,
+    available,
+    earliest,
+    guarded_read,
+    parents,
+    source_day,
+)
 
 
 @dataclass(frozen=True)
@@ -136,11 +143,9 @@ def _entry(ordered):
     _, lead, _, _ = ordered[0]
     metas = [parent.metadata for _, _, parent, _ in ordered]
     owners = {}
-    tags = []
     for meta in metas:
         for person in meta.get("participant_identities") or ():
             owners[str(person["sender_id"])] = person
-        tags.extend(meta.get("time_tags") or ())
     stamp = max(m["create_time"] for m in metas)
     return {
         "id": lead["id"],
@@ -150,7 +155,24 @@ def _entry(ordered):
         "metadata": {
             "create_time": stamp,
             "importance": max(m.get("importance", 0.5) for m in metas),
-            "time_tags": list(dict.fromkeys(tags)),
+            "key_facts": [fact.content for _, _, _, fact in ordered],
+            "fact_sources": [
+                {
+                    "source_id": hit["id"],
+                    "atom_id": fact.atom_id,
+                    "date": source_day(parent.metadata),
+                    # Keep a short, non-date label such as "Monday" as
+                    # original wording. Never attach multiple parent days.
+                    "label": tags[0]
+                    if (
+                        len(tags := parent.metadata.get("time_tags") or ()) == 1
+                        and len(tags[0]) <= 24
+                        and tags[0].isalpha()
+                    )
+                    else None,
+                }
+                for _, hit, parent, fact in ordered
+            ],
             "participant_identities": list(owners.values()),
             "retrieved_atom_ids": [f.atom_id for _, _, _, f in ordered],
         },

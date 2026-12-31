@@ -7,7 +7,9 @@ import asyncio
 import json
 import sqlite3
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 import aiosqlite
 
@@ -19,6 +21,11 @@ from .conversation_store_maintenance import ConversationStoreMaintenanceMixin
 from .sqlite_connection import open_connection
 
 _SUPPORTS_RETURNING = sqlite3.sqlite_version_info >= (3, 35, 0)
+
+
+class MessageActivity(NamedTuple):
+    clocks: tuple[float, float | None, float]
+    generation: int
 
 
 class ConversationStore(ConversationStoreMaintenanceMixin):
@@ -63,11 +70,14 @@ class ConversationStore(ConversationStoreMaintenanceMixin):
 
     async def close(self) -> None:
         """关闭数据库连接"""
-        conn = self.connection
-        if conn is not None:
-            await conn.close()
-            self.connection = None
-            logger.info("[ConversationStore] 数据库连接已关闭")
+        # Closing SQLite would release hold_activity()'s reservation while
+        # the memory database may still be committing on another thread.
+        async with self._write_lock:
+            conn = self.connection
+            if conn is not None:
+                await conn.close()
+                self.connection = None
+                logger.info("[ConversationStore] 数据库连接已关闭")
 
     async def _create_tables(self) -> None:
         """创建数据库表结构"""
@@ -102,7 +112,48 @@ class ConversationStore(ConversationStoreMaintenanceMixin):
             )
         """)
 
-        await self._conn.commit()
+        await self._install_activity()
+
+    async def _install_activity(self) -> None:
+        """Count each mutation in the same transaction as its message write."""
+        conn = self._conn
+        now = "(julianday('now') - 2440587.5) * 86400.0"
+        await conn.execute("BEGIN IMMEDIATE")
+        try:
+            if not await conn.execute_fetchall(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_activity'"
+            ):
+                await conn.execute("""
+                    CREATE TABLE message_activity(
+                        session_id TEXT PRIMARY KEY, landed_at REAL NOT NULL,
+                        generation INTEGER NOT NULL)
+                """)
+                # Old databases have no trustworthy ingestion time. Start one
+                # quiet period on upgrade, without scanning any message text.
+                await conn.execute(
+                    f"INSERT INTO message_activity SELECT session_id, {now}, 1 FROM sessions"
+                )
+            for name, operation, ref, condition in (
+                ("insert", "INSERT", "NEW", ""),
+                ("delete", "DELETE", "OLD", ""),
+                ("update", "UPDATE", "NEW", ""),
+                ("move", "UPDATE", "OLD", "WHEN OLD.session_id != NEW.session_id"),
+            ):
+                await conn.execute(f"""
+                    CREATE TRIGGER IF NOT EXISTS message_activity_{name}
+                    AFTER {operation} ON messages {condition}
+                    BEGIN
+                        INSERT INTO message_activity(session_id, landed_at, generation)
+                        VALUES ({ref}.session_id, {now}, 1)
+                        ON CONFLICT(session_id) DO UPDATE SET
+                            landed_at=MAX(landed_at, excluded.landed_at),
+                            generation=generation+1;
+                    END
+                """)
+            await conn.commit()
+        except BaseException:
+            await conn.rollback()
+            raise
 
     async def _create_indexes(self) -> None:
         """创建索引以优化查询性能"""
@@ -219,6 +270,38 @@ class ConversationStore(ConversationStoreMaintenanceMixin):
                 "metadata": row["metadata"],
             }
         )
+
+    async def _activity(self, session_id: str) -> MessageActivity | None:
+        async with self._conn.execute(
+            """
+            SELECT s.last_active_at,
+                (SELECT MAX(m.timestamp) FROM messages m WHERE m.session_id=s.session_id),
+                a.landed_at, a.generation
+            FROM sessions s JOIN message_activity a ON s.session_id=a.session_id
+            WHERE s.session_id=?
+            """,
+            (session_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return MessageActivity((row[0], row[1], row[2]), row[3]) if row else None
+
+    async def activity_times(self, session_id: str) -> MessageActivity | None:
+        """Read event and ingestion clocks together with their change counter."""
+        async with self._write_lock:
+            return await self._activity(session_id)
+
+    @asynccontextmanager
+    async def hold_activity(self, session_id: str):
+        """Reserve conversation writes through the isolated host's LM commit."""
+        async with self._write_lock:
+            conn = self._conn
+            if conn.in_transaction:
+                raise RuntimeError("Unexpected conversation write in progress")
+            try:
+                await conn.execute("BEGIN IMMEDIATE")
+                yield await self._activity(session_id)
+            finally:
+                await conn.rollback()
 
     async def get_summary_state(self, session_id: str) -> tuple[int, dict]:
         """Read the current count and progress together, without loading participants."""

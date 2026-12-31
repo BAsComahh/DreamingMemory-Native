@@ -30,7 +30,10 @@ class GraphVectorRetriever:
 
     _MAX_MEMORY_VECTOR_CHARS = 4000
 
-    def __init__(self, faiss_db, config: dict[str, Any] | None = None):
+    def __init__(
+        self, faiss_db, config: dict[str, Any] | None = None, *, source_db=None
+    ):
+        self.source_db = source_db
         self.faiss_db = faiss_db
         self.config = config or {}
 
@@ -82,6 +85,13 @@ class GraphVectorRetriever:
         entries: list[tuple[str, dict[str, Any]]],
     ) -> int:
         """Insert one source memory's aggregated graph vector."""
+        if entries and entries[0][1].get("dream_stage"):
+            # Batch rollback may drop a document before FAISS is durable.
+            # Keep its UUID until the event owner has verified cleanup.
+            content, metadata = self._aggregate_memory_entries(entries)
+            return await VectorRetriever(self.faiss_db, self.config).add_document(
+                content, metadata
+            )
         ids = await self.add_memory_entries_batch([entries])
         if len(ids) != 1:
             raise RuntimeError(f"expected one graph vector id, got {len(ids)}")
@@ -152,6 +162,7 @@ class GraphVectorRetriever:
             k,
             metadata_filters,
             source_key="source_memory_id",
+            source_db=self.source_db,
             prefix=self.config.get("embedding_query_prefix", ""),
         )
 

@@ -536,6 +536,8 @@ class GraphStoreWriteMixin:
         nodes: list[GraphNode],
         edges: list[GraphEdge],
         entries: list[GraphEntry],
+        *,
+        preserve_nodes: bool = False,
     ) -> tuple[list[int], list[int]]:
         """Replace one memory's graph artifacts in a single transaction.
 
@@ -551,7 +553,12 @@ class GraphStoreWriteMixin:
                 db, source_memory_id
             )
             entry_ids = await self._write_structure_rows(
-                db, nodes, edges, entries, self._now_iso()
+                db,
+                nodes,
+                edges,
+                entries,
+                self._now_iso(),
+                preserve_nodes=preserve_nodes,
             )
             await self._delete_orphan_nodes(db, candidate_node_ids)
             await db.commit()
@@ -564,6 +571,8 @@ class GraphStoreWriteMixin:
         edges: list[GraphEdge],
         entries: list[GraphEntry],
         now: str,
+        *,
+        preserve_nodes: bool = False,
     ) -> list[int]:
         """Write nodes, edges and entries through an existing connection."""
         node_key_to_id: dict[str, int] = {}
@@ -571,6 +580,19 @@ class GraphStoreWriteMixin:
         entry_ids: list[int] = []
 
         for node in nodes:
+            if preserve_nodes:
+                # replace_memory_graph already owns BEGIN IMMEDIATE. A shared
+                # node may belong to a second chat even in an offline host.
+                cursor = await db.execute(
+                    "SELECT id,metadata FROM graph_nodes WHERE node_key=?",
+                    (node.node_key,),
+                )
+                existing = await cursor.fetchone()
+                if existing is not None:
+                    if safe_json_dict(existing[1]).get("summary"):
+                        raise ValueError("Shared graph node already contains a summary")
+                    node_key_to_id[node.node_key] = int(existing[0])
+                    continue
             node_key_to_id[node.node_key] = await self._upsert_node(db, node, now)
 
         for edge in edges:

@@ -356,6 +356,7 @@ class MemoryEngine:
         self.graph_vector_retriever = GraphVectorRetriever(
             self.graph_vector_db,
             self.config,
+            source_db=self.faiss_db,
         )
         self.graph_retriever = GraphRetriever(
             self.graph_keyword_retriever,

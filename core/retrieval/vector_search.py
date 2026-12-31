@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Any, Literal, cast, overload
 
+from ...storage.schema import DOCUMENT_STATUS_EXPRESSION
 from ..faiss_async_persist import get_async_persister
 from ..memory_scope import (
     adapter_sql,
@@ -14,6 +15,7 @@ from ..memory_scope import (
     normalize_memory_scopes,
     plugin_origin_sql,
 )
+from ..utils.json_utils import safe_json_dict
 
 query_embeddings: ContextVar[dict[Any, Any] | None] = ContextVar(
     "livingmemory_query_embeddings", default=None
@@ -29,6 +31,7 @@ async def retrieve_documents(
     offset: int = 0,
     *,
     ids_only: Literal[True],
+    active_only: bool = False,
     origin: str | None = None,
 ) -> Any: ...
 
@@ -42,6 +45,7 @@ async def retrieve_documents(
     offset: int = 0,
     *,
     ids_only: Literal[False] = False,
+    active_only: bool = False,
     origin: str | None = None,
 ) -> list[dict[str, Any]]: ...
 
@@ -54,6 +58,7 @@ async def retrieve_documents(
     offset: int = 0,
     *,
     ids_only: bool = False,
+    active_only: bool = False,
     origin: str | None = None,
 ) -> Any:
     """Apply request ownership in SQL before limiting host document reads."""
@@ -61,7 +66,13 @@ async def retrieve_documents(
     multi_value_filters = any(
         isinstance(value, (list, tuple, set)) for value in metadata_filters.values()
     )
-    if not origin and not ids_only and not adapters and not multi_value_filters:
+    if (
+        not origin
+        and not ids_only
+        and not active_only
+        and not adapters
+        and not multi_value_filters
+    ):
         return await db.document_storage.get_documents(
             metadata_filters=metadata_filters, ids=ids, limit=limit, offset=offset
         )
@@ -71,6 +82,8 @@ async def retrieve_documents(
     for i in range(len(adapters)):
         predicate = predicate.replace("?", f":adapter_{i}", 1)
     conditions = [predicate]
+    if active_only:
+        conditions.append(f"{DOCUMENT_STATUS_EXPRESSION} = 'active'")
     if origin:
         clause, params = plugin_origin_sql("metadata", origin)
         for i, value in enumerate(params):
@@ -117,8 +130,30 @@ async def retrieve_documents(
         ]
 
 
+async def _active_graph_documents(source_db, filters, documents, source_key):
+    """Recheck parent visibility on just the newly fetched FAISS window."""
+    # Undo needs the old graph vectors, whose own metadata does not follow
+    # source status. Exclude them before counting k, so the normal bounded
+    # expansion can still find an active neighbor using the same embedding.
+    sources = []
+    for doc in documents:
+        key = safe_json_dict(doc.get("metadata")).get(source_key)
+        if type(key) is int:
+            sources.append((key, doc))
+    active = await retrieve_documents(
+        source_db,
+        filters,
+        ids=[key for key, _ in sources],
+        ids_only=True,
+        active_only=True,
+        limit=None,
+    )
+    active_ids = set(active)
+    return [doc for key, doc in sources if key in active_ids]
+
+
 async def retrieve_vectors(
-    db, query, k, filters, *, source_key="id", prefix="", origin=None
+    db, query, k, filters, *, source_key="id", source_db=None, prefix="", origin=None
 ):
     """Retrieve unique active candidates without repeating the embedding request.
 
@@ -129,6 +164,7 @@ async def retrieve_vectors(
         filters: Session and persona restrictions.
         prefix: Model-specific input prefix, excluded from stored text.
         source_key: Document field used to deduplicate graph source memories.
+        source_db: Main store whose current status governs graph vectors.
 
     Returns:
         Ranked vector hits. 作用域候选不超过 8192 条时用 IDSelectorBatch 一次
@@ -231,6 +267,10 @@ async def retrieve_vectors(
                     origin=origin,
                     limit=len(new_ids),
                 )
+                if source_db is not None and documents:
+                    documents = await _active_graph_documents(
+                        source_db, filters, documents, source_key
+                    )
                 for document in documents:
                     documents_by_id[int(document["id"])] = document
             raw = (

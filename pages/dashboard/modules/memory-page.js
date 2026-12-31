@@ -3,7 +3,7 @@
  * 负责记忆列表展示、虚拟滚动、筛选和排序
  */
 
-import { normalizeImportance, esc, statusPill, typeLabel, originLabel, showToast } from "./utils.js";
+import { normalizeImportance, esc, statusPill, typeLabel, originLabel, showToast, deletionIssue } from "./utils.js";
 
 export class MemoryPage {
   constructor(state, apiClient, peekPanel) {
@@ -422,14 +422,8 @@ export class MemoryPage {
         { memory_ids: ids },
         { retries: 0 }
       );
-      const deleted = Number(result.deleted_count || 0);
-      if (deleted !== ids.length) {
-        const failedIds = Array.isArray(result.failed_ids) ? result.failed_ids : [];
-        const failed = ids.length - deleted;
-        showToast(window.t("delete.partialFailed", deleted, failed, failedIds.join(", ") || "--"), true);
-      } else {
-        showToast(window.t("delete.success", deleted));
-      }
+      const issue = deletionIssue(result, ids.length);
+      showToast(issue ?? window.t("delete.success", ids.length), issue !== null);
       this.state.memory.selectedIds.clear();
       this.peek.close();
       await this.fetch();
@@ -470,7 +464,11 @@ export class MemoryPage {
       const updated = Number(result.updated_count || 0);
       const failed = Number(result.failed_count || 0);
       if (failed > 0) {
-        showToast(window.t("batchEdit.partialFailed", updated, failed), true);
+        const messages = [window.t("batchEdit.partialFailed", updated, failed)];
+        if (Array.isArray(result.managed_ids) && result.managed_ids.length) {
+          messages.push(window.t("batchEdit.managed", result.managed_ids.join(", ")));
+        }
+        showToast(messages.join("\n"), true);
       } else {
         showToast(window.t("batchEdit.success", updated));
       }

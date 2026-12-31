@@ -83,6 +83,71 @@ def _participant_identity_label(identity: Any) -> str:
     return f"{display_name}#{sender_id[-4:]}"
 
 
+def _event_source_times(metadata: dict, body: str, markers: tuple[str, ...]) -> str:
+    """Label source days without rewriting or truncating any fact.
+
+    Native events order facts by parent. Adjacent facts from one parent
+    share a single range, bounded by the 20-source publication limit.
+    Character positions refer to the final compacted, single-line body.
+    """
+    sources = metadata.get("fact_sources")
+    facts = metadata.get("key_facts")
+    ids = metadata.get("retrieved_atom_ids")
+    if not (
+        isinstance(sources, list)
+        and isinstance(facts, list)
+        and isinstance(ids, list)
+        and 0 < len(sources) == len(facts) == len(ids) <= 256
+        and all(isinstance(s, dict) and "source_id" in s for s in sources)
+    ):
+        return ""
+    parts = [_compact_injection_text(fact, markers) for fact in facts]
+    if " ".join(parts) != body:
+        return ""
+    labels = []
+    positions = []
+    start = first = 1
+    end = 0
+    for i, (src, aid, part) in enumerate(zip(sources, ids, parts, strict=True), 1):
+        if src.get("atom_id") != aid or not part:
+            return ""
+        end += len(part) + (i > 1)
+        if i < len(sources) and sources[i]["source_id"] == src["source_id"]:
+            if sources[i].get("date") != src.get("date"):
+                return ""
+            continue
+        day = src.get("date")
+        if not isinstance(day, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day
+        ):
+            day = "不详"
+        number = str(i) if first == i else f"{first}–{i}"
+        if metadata.get("dream_event"):
+            labels.append(f"第{number}条({start}–{end})={day}")
+        else:
+            label = src.get("label")
+            if (
+                day == "不详"
+                and isinstance(label, str)
+                and label.isalpha()
+                and len(label) <= 24
+            ):
+                day = f"原标签 {label}"
+            positions.append(f"{start}–{end}")
+            labels.append(day)
+        if len(labels) > 20:
+            return ""
+        first, start = i + 1, end + 2
+    if positions:
+        return (
+            "Source time: 来源日（非事件日，依次对应正文字位 "
+            + "、".join(positions)
+            + "）"
+            + "、".join(labels)
+        )
+    return "Source time: 来源日（非事件日，括号为正文字位）" + "，".join(labels)
+
+
 def _memory_metadata_rows(
     metadata: dict, markers: tuple[str, ...], *, discrete_dates: bool = False
 ) -> list[str]:
@@ -123,7 +188,7 @@ def _memory_metadata_rows(
             rows.append(f"Key facts: {_compact_injection_text(facts_str, markers)}")
 
     time_tags = metadata.get("time_tags", [])
-    if time_tags and isinstance(time_tags, list):
+    if not metadata.get("dream_event") and time_tags and isinstance(time_tags, list):
         separator = "、" if discrete_dates else " - "
         tags_str = separator.join(str(value) for value in time_tags if value)
         if tags_str:
@@ -254,7 +319,11 @@ def format_memories_for_injection(
 
             # 构建紧凑单语条目头：记忆编号 + 重要性 + 写入时间 + 话题。
             head_parts = [f"记忆 #{idx} · 重要性 {importance:.2f}"]
-            if time_str:
+            if (
+                time_str
+                and not metadata.get("dream_event")
+                and not (isinstance(mem, dict) and mem.get("source_ids"))
+            ):
                 head_parts.append(time_str)
             topics = metadata.get("topics", [])
             if isinstance(topics, list) and topics:
@@ -266,7 +335,9 @@ def format_memories_for_injection(
             entry_parts = [" · ".join(head_parts)]
 
             # 添加元数据信息（Participants/Key facts/Source time）
-            event_entry = isinstance(mem, dict) and bool(mem.get("source_ids"))
+            event_entry = bool(metadata.get("dream_event")) or (
+                isinstance(mem, dict) and bool(mem.get("source_ids"))
+            )
             metadata_parts = _memory_metadata_rows(
                 metadata, markers, discrete_dates=event_entry
             )
@@ -280,6 +351,10 @@ def format_memories_for_injection(
             display_content = _compact_injection_text(
                 _memory_injection_content(content, metadata), markers
             )
+            if event_entry:
+                source_times = _event_source_times(metadata, display_content, markers)
+                if source_times:
+                    entry_parts.append(source_times)
             # 单条记忆也截断：导入的长记忆可能上千字符，避免单条挤占全部预算。
             if len(display_content) > _MAX_INJECTION_ENTRY_CHARS:
                 if event_entry:

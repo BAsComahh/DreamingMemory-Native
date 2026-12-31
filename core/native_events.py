@@ -13,8 +13,10 @@ from pathlib import Path
 
 from ..storage import organize_store
 from ..storage.sqlite_connection import BUSY_TIMEOUT_MS
+from . import dreaming
 from . import organize_atoms as atoms
-from .memory_scope import adapter_visible
+from .memory_scope import adapter_sql, adapter_visible, plugin_origin_sql
+from .utils.formatting import _MAX_INJECTION_ENTRY_CHARS, _compact_injection_text
 
 # No copies of text in the receipt. Names in this table describe an exact
 # ownership transfer, not a best-effort instruction to regenerate old facts.
@@ -69,9 +71,22 @@ class RebuildBlocked(RuntimeError):
     """A rebuild would discard the suspended documents needed by undo."""
 
 
+def pending(db, scope=None):
+    return bool(
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='livingmemory_event_stages'"
+        ).fetchone()
+        and db.execute(
+            "SELECT 1 FROM livingmemory_event_stages WHERE ? IS NULL OR scope=? LIMIT 1",
+            (scope, scope),
+        ).fetchone()
+    )
+
+
 def _in_use(db):
     return (
-        _exists(db)
+        pending(db)
+        or _exists(db)
         and db.execute(
             "SELECT 1 FROM livingmemory_event_merges WHERE undone=0 "
             "OR json_type(manifest, '$.cleanup') IS NOT NULL LIMIT 1"
@@ -100,24 +115,43 @@ async def rebuilding(engine, path):
             engine._event_rebuilds -= 1
 
 
-async def protected_ids(db, ids):
+async def protected_ids(db, ids, *, report=None):
     """Exclude active sources and outputs before destructive legacy operations."""
-    if (
-        db is None
-        or not ids
-        or not await db.execute_fetchall(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='livingmemory_event_merges'"
-        )
-    ):
+    if db is None or not ids:
         return set()
     slots = ",".join("?" for _ in ids)
+    ownership, params = adapter_sql("d.metadata")
+    staged = set()
+    if await db.execute_fetchall(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='livingmemory_event_stages'"
+    ):
+        rows = await db.execute_fetchall(
+            f"SELECT s.memory_id, (d.doc_id=s.uid AND {ownership}) "
+            "FROM livingmemory_event_stages s LEFT JOIN documents d ON d.id=s.memory_id "
+            f"WHERE s.memory_id IN ({slots})",
+            (*params, *ids),
+        )
+        staged = {int(r[0]) for r in rows}
+        if report is not None:
+            report["cleanup_pending_ids"].extend(
+                int(k) for k, visible in rows if visible
+            )
+    if not await db.execute_fetchall(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='livingmemory_event_merges'"
+    ):
+        return staged
     rows = await db.execute_fetchall(
-        f"SELECT d.id FROM documents d JOIN livingmemory_event_merges b "
+        f"SELECT d.id,b.undone,({ownership}) FROM documents d JOIN livingmemory_event_merges b "
         f"ON b.request=json_extract(d.metadata,'$.dream_event') "
         f"WHERE d.id IN ({slots}) AND (b.undone=0 OR json_type(b.manifest,'$.cleanup') IS NOT NULL)",
-        tuple(ids),
+        (*params, *ids),
     )
-    return {int(r[0]) for r in rows}
+    if report is not None:
+        for key, undone, visible in rows:
+            if visible and key not in staged:
+                field = "cleanup_pending_ids" if undone else "active_event_ids"
+                report[field].append(int(key))
+    return staged | {int(r[0]) for r in rows}
 
 
 def receipt(row):
@@ -150,35 +184,163 @@ def ensure_fresh(db, request):
         raise ValueError("Uncommitted event staging found; inspect the isolated copy")
 
 
+def _usable(db, p, installed):
+    meta = p.metadata
+    return (
+        adapter_visible(meta)
+        and not meta.get("dream_event")
+        and bool(meta.get("atom_types"))
+        and len({f.content for f in p.facts}) == len(p.facts)
+        and not (
+            installed
+            and db.execute(
+                "SELECT 1 FROM organize_atom_parents WHERE parent_uid=?", (p.uid,)
+            ).fetchone()
+        )
+    )
+
+
 def selection(db, ids, origin, persona):
     scope = atoms.atom_scope(origin, persona)
     installed = organize_store.installed(db.execute(organize_store.TABLES))
     current = atoms.parents(db, ids, origin, persona)
     if set(current) != set(ids):
         raise ValueError("Missing or ineligible event sources")
-    for p in current.values():
-        meta = p.metadata
-        if (
-            not adapter_visible(meta)
-            or meta.get("dream_event")
-            or not meta.get("atom_types")
-            or len({f.content for f in p.facts}) != len(p.facts)
-            or (
-                installed
-                and db.execute(
-                    "SELECT 1 FROM organize_atom_parents WHERE parent_uid=?", (p.uid,)
-                ).fetchone()
-            )
-        ):
-            raise ValueError("Ambiguous, bound or unowned source")
-    ordered = sorted(ids, key=lambda k: (current[k].metadata["create_time"], k))
+    if not all(_usable(db, p, installed) for p in current.values()):
+        raise ValueError("Ambiguous, bound or unowned source")
+    return _ordered(scope, current)
+
+
+def _ordered(scope, current):
+    ordered = sorted(current, key=lambda k: (current[k].metadata["create_time"], k))
     version = atoms._digest([scope, [(k, current[k].version) for k in ordered]])
     return {k: current[k] for k in ordered}, version
 
 
 def preview(db, ids, origin, persona):
     current, revision = selection(db, ids, origin, persona)
+    return _items(current, revision)
+
+
+def _items(current, revision):
     return {"revision": revision, "items": [p.item(k) for k, p in current.items()]}
+
+
+def dream_preview(
+    db, origin, persona, request_id, *, automatic=False, confirming=False
+):
+    """Count eligible parents, not fragments. Never sample other scopes to fill a page."""
+    scope = atoms.atom_scope(origin, persona)
+    receipts = _exists(db)
+    # Any unresolved stage reserves numeric ids in the shared indexes. Do not
+    # spend another scope's daily attempt while reserve() would refuse it.
+    if pending(db):
+        return {"status": "maintenance"}, None
+    if (
+        receipts
+        and db.execute(
+            "SELECT 1 FROM livingmemory_event_merges "
+            "WHERE scope=? AND json_type(manifest,'$.cleanup') IS NOT NULL LIMIT 1",
+            (scope,),
+        ).fetchone()
+    ):
+        return {"status": "maintenance"}, None
+
+    # Before the first successful switch even the receipts table may be absent.
+    orphan = (
+        "SELECT 1 FROM documents d WHERE json_extract(d.metadata,'$.session_id')=? "
+        "AND json_extract(d.metadata,'$.persona_id')=? "
+        "AND json_type(d.metadata,'$.dream_event') IS NOT NULL"
+    )
+    args = [origin, persona]
+    if receipts:
+        orphan += (
+            " AND NOT EXISTS (SELECT 1 FROM livingmemory_event_merges b "
+            "WHERE b.request=json_extract(d.metadata,'$.dream_event') AND b.scope=?)"
+        )
+        args.append(scope)
+    if db.execute(orphan + " LIMIT 1", args).fetchone():
+        return {"status": "maintenance"}, None
+    if receipts:
+        row = db.execute(
+            "SELECT batch,manifest,undone FROM livingmemory_event_merges WHERE scope=? AND request=?",
+            (scope, atoms._digest([origin, persona, request_id])),
+        ).fetchone()
+        if row:
+            if automatic:
+                prior = receipt({"batch": row[0], "manifest": row[1], "undone": row[2]})
+                return {"status": "done", "receipt": prior}, None
+            return {"status": "done"}, None
+
+    if automatic and not confirming:
+        prior = dreaming.previous(db, scope, request_id)
+        if prior:
+            return {"status": prior}, None
+    seen = dreaming.seen_reader(db, scope) if automatic else None
+    budget = dreaming.PageBudget() if automatic else None
+    unseen = False
+    count = 0
+    installed = organize_store.installed(db.execute(organize_store.TABLES))
+    clause, params = plugin_origin_sql("d.metadata", origin)
+    # Exclude both active and undone public bindings before loading atoms.
+    # A lookup per parent otherwise adds a round trip per historical record.
+    if installed:
+        clause = (
+            f"({clause}) AND NOT EXISTS (SELECT 1 FROM organize_atom_parents "
+            "WHERE parent_uid=d.doc_id)"
+        )
+    candidates = db.execute(
+        f"""SELECT d.id FROM documents d INDEXED BY idx_doc_create_time WHERE {clause}
+            AND json_extract(d.metadata,'$.session_id')=?
+            AND json_extract(d.metadata,'$.persona_id')=?
+            AND json_type(d.metadata,'$.dream_restored') IS NULL
+            AND json_type(d.metadata,'$.dream_event') IS NULL
+            ORDER BY COALESCE(CAST(json_extract(d.metadata, '$.create_time') AS REAL), 0), d.id""",
+        (*params, origin, persona),
+    )
+    current = budget.current if budget else {}
+    while len(current) < 20 and (rows := candidates.fetchmany(20)):
+        page = atoms.parents(db, [row[0] for row in rows], origin, persona)
+        reviewed = seen(page) if seen else set()
+        for key, parent in page.items():
+            # Complete coverage requires space for a second source and each
+            # indivisible fact. Separate short parts may still span many entries.
+            if (
+                _usable(db, parent, installed=False)  # Already filtered by SQL.
+                and len(parent.facts) < 256
+                and all(
+                    len(_compact_injection_text(f.content, ()))
+                    <= _MAX_INJECTION_ENTRY_CHARS
+                    for f in parent.facts
+                )
+            ):
+                count += 1
+                if budget and key in reviewed:
+                    budget.remember_bridge(key, parent)
+                    continue
+                unseen = True
+                if budget:
+                    budget.offer(key, parent)
+                else:
+                    current[key] = parent
+                if len(current) == 20:
+                    break
+    if count < 11:
+        return {"status": "few", "count": count}, None
+    if not unseen:
+        return {"status": "unchanged"}, None
+    # Keep a short connection to previously reviewed material. Old sources
+    # alone cannot form an event and never displace an unseen source.
+    if budget and len(current) < 11:
+        budget.add_bridges()
+    if len(current) < 2:
+        return {"status": "few", "count": len(current)}, None
+    page = {"status": "ready", **_items(*_ordered(scope, current))}
+    if budget:
+        page["reviewed"] = budget.reviewed
+        budget.check(page)
+        page["review_keys"] = [dreaming.review_key(p) for p in current.values()]
+    return page, atoms.earliest(current)
 
 
 def _identities(metas):
@@ -389,22 +551,32 @@ def live_view(db, key, meta):
     visible = {k: meta[k] for k in _HIT_FIELDS if k in meta}
     if meta.get("dream_event"):
         visible["consolidated_from"] = list(dict.fromkeys(owners))
-    elif isinstance(topics := metas[0].get("topics"), list):
-        # Restore a label only when a surviving sentence still says it.
-        visible["topics"] = [
-            tag
-            for tag in topics
-            if isinstance(tag, str)
-            and tag.strip()
-            and any(tag in body for body in contents)
-        ]
-    tags = list(dict.fromkeys(tag for m in metas for tag in m.get("time_tags") or ()))
+        # A parent spanning several days cannot date any individual fact.
+        # Keep provenance aligned with the *surviving* atoms, never with the
+        # published summary, which may also cover forgotten facts.
+        sources = []
+        for aid, owner, parent in zip(ids, owners, metas, strict=True):
+            day = atoms.source_day(parent)
+            sources.append({"atom_id": aid, "source_id": owner, "date": day})
+        visible["fact_sources"] = sources
+        live_tags = list(dict.fromkeys(s["date"] for s in sources if s["date"]))
+    else:
+        live_tags = list(dict.fromkeys(metas[0].get("time_tags") or ()))
+        if isinstance(topics := metas[0].get("topics"), list):
+            # Restore a label only when a surviving sentence still says it.
+            visible["topics"] = [
+                tag
+                for tag in topics
+                if isinstance(tag, str)
+                and tag.strip()
+                and any(tag in body for body in contents)
+            ]
     return (
         "\n".join(dict.fromkeys(contents)),
         {
             **visible,
             "participant_identities": _identities(metas),
-            "time_tags": tags,
+            "time_tags": live_tags,
             "key_facts": list(contents),
             "retrieved_atom_ids": list(ids),
         },
@@ -423,7 +595,7 @@ def _move(db, aid, old, new):
         raise ValueError("Event atom no longer belongs to the selected document")
 
 
-def activate(db, args, request, fingerprint, staged):
+def activate(db, args, request, fingerprint, staged, graph_documents):
     prior = lookup(db, request, fingerprint)
     if prior:
         return prior
@@ -447,6 +619,7 @@ def activate(db, args, request, fingerprint, staged):
         ):
             raise ValueError("Changed staged event")
         meta["status"] = "active"
+        meta.pop("dream_stage", None)
         outputs.append(_save(db, key, uid, meta))
         for old, aid in refs:
             row = db.execute("SELECT * FROM memory_atoms WHERE id=?", (aid,)).fetchone()
@@ -462,6 +635,7 @@ def activate(db, args, request, fingerprint, staged):
         "outputs": outputs,
         "moves": moves,
         "bodies": _bodies(db, sources + outputs),
+        "graph_documents": graph_documents,
     }
     db.execute(_TABLE)
     db.execute(
@@ -599,7 +773,16 @@ def retired(db, origin, persona, batch, *, finish=False):
     if current and current != cleanup["graph"]:
         raise ValueError("Changed graph ownership")
     if not finish:
-        return cleanup["graph"], bool(current)
+        for _, key, gid in cleanup["graph"]:
+            if (
+                gid is not None
+                and db.execute(
+                    "SELECT 1 FROM graph_entries WHERE vector_doc_id=? AND source_memory_id<>?",
+                    (gid, key),
+                ).fetchone()
+            ):
+                raise ValueError("Shared retired graph vector")
+        return cleanup["graph"], bool(current), data.get("graph_documents")
     if current or any(
         db.execute(
             "SELECT 1 FROM graph_edges WHERE source_memory_id=? LIMIT 1", (k,)
