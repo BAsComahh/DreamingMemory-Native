@@ -14,6 +14,7 @@ import {
   metaItem,
   originLabel,
   showToast,
+  deletionIssue,
   captureFormSnapshot,
   hasFormChanges,
   canDiscardChanges
@@ -602,24 +603,40 @@ export class PeekPanel {
    * @param {number} id - 记忆 ID
    */
   async deleteSingleMemory(id) {
+    const generation = this._detailGeneration;
     const confirmed = await this.showConfirmDialog(
       window.t("confirm.deleteTitle"),
       window.t("confirm.deleteMessage", id)
     );
 
-    if (!confirmed) return;
+    if (!confirmed || generation !== this._detailGeneration) return;
 
+    let issue;
     try {
-      await this.api.post("memories/batch-delete", { memory_ids: [id] });
-      showToast(window.t("memory.deleted"));
-      this.close();
-
-      // 通知刷新记忆列表
-      if (window.lmRefreshMemories) {
-        await window.lmRefreshMemories();
-      }
+      const result = await this.api.post(
+        "memories/batch-delete",
+        { memory_ids: [id] },
+        { retries: 0 }
+      );
+      issue = deletionIssue(result, 1);
     } catch (e) {
-      showToast(e.message || window.t("memory.deleteFailed"), true);
+      issue = e?.message || window.t("memory.deleteFailed");
+    }
+    if (issue !== null) {
+      // Replace the spent confirmation, never a newer detail or a cached private record.
+      if (generation === this._detailGeneration) {
+        const body = globalThis.document?.getElementById("peek-body");
+        if (body) body.textContent = issue;
+      }
+      showToast(issue, true);
+      return;
+    }
+    showToast(window.t("memory.deleted"));
+    if (generation === this._detailGeneration) this.close();
+    try {
+      if (window.lmRefreshMemories) await window.lmRefreshMemories();
+    } catch {
+      showToast(window.t("misc.fetchMemoriesFail"), true);
     }
   }
 

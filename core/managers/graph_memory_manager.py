@@ -78,11 +78,18 @@ class GraphMemoryManager:
                 )
             return
 
+        staging = bool(metadata and metadata.get("dream_stage"))
+        if staging:
+            for node in extracted.nodes:
+                if node.node_type == "summary":
+                    raise ValueError("An event summary cannot be a shared node")
+                node.metadata.pop("summary", None)
         removed_vector_doc_ids, entry_ids = await self.graph_store.replace_memory_graph(
             source_memory_id,
             extracted.nodes,
             extracted.edges,
             extracted.entries,
+            **({"preserve_nodes": True} if staging else {}),
         )
         if len(entry_ids) != len(extracted.entries):
             raise RuntimeError(
@@ -102,7 +109,14 @@ class GraphMemoryManager:
             # including facts beyond the graph extractor's node limit.
             body = " ".join(content.split())
             vector_entries = [
-                (body, {**meta, "dream_stage": metadata["dream_stage"]})
+                (
+                    body,
+                    {
+                        **meta,
+                        "dream_stage": metadata["dream_stage"],
+                        "adapter_id": metadata["adapter_id"],
+                    },
+                )
                 for _, meta in vector_entries
             ]
         vector_doc_id = await self.graph_vector_retriever.add_memory_entries(

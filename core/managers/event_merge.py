@@ -128,6 +128,8 @@ async def _vector(engine, s):
         not doc["doc_id"]
         or meta.get("source_memory_id") != key
         or meta.get("dream_stage") != s["token"]
+        or not adapter_visible(meta)
+        or meta.get("adapter_id") != str(meta.get("session_id")).partition(":")[0]
         or atoms.atom_scope(meta.get("session_id"), meta.get("persona_id"))
         != s["scope"]
         or atoms._digest(meta.get("canonical_summary")) != s["body"]
@@ -184,6 +186,10 @@ async def _recover(engine, origin, persona, request=None):
         if present:
             if not await engine.bm25_retriever.delete_document(key):
                 raise RuntimeError("Staged full text deletion failed")
+            if await engine.db_connection.execute_fetchall(
+                "SELECT 1 FROM livingmemory_memories_fts WHERE doc_id=? LIMIT 1", (key,)
+            ):
+                raise RuntimeError("Staged full text remains")
             if key in await _persist(engine):
                 await engine.faiss_db.embedding_storage.delete([key])
             if key in await _persist(engine):
@@ -298,6 +304,15 @@ async def _cleanup(engine, origin, persona, result):
     if not actual <= expected or (linked and actual != expected):
         raise ValueError("Unexpected graph vector ownership")
     graph = engine.graph_memory_manager
+    # Flush removal while graph documents still prove which IDs are ours.
+    # After an interrupted SQL cleanup the next undo can replay safely.
+    live_ids = _graph_ids(engine)
+    remove = sorted(v for _, v in actual if v in live_ids)
+    if remove:
+        await engine.graph_vector_db.embedding_storage.delete(remove)
+    await _persist(engine)
+    if any(v in _graph_ids(engine) for _, v in expected):
+        raise RuntimeError("Graph vector cleanup deferred")
     if linked:
         if not await graph.batch_delete_memories(keys):
             raise RuntimeError("Graph cleanup deferred")
@@ -397,6 +412,8 @@ class _Decision:
             if revision != self.page["revision"]:
                 raise dreaming.Changed
             if claim:
+                if events.pending(db):
+                    return "maintenance"
                 return dreaming.claim(
                     db, self.scope, self.page["request_id"], self.page["ticket"]
                 )

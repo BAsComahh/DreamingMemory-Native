@@ -82,6 +82,13 @@ class GraphVectorRetriever:
         entries: list[tuple[str, dict[str, Any]]],
     ) -> int:
         """Insert one source memory's aggregated graph vector."""
+        if entries and entries[0][1].get("dream_stage"):
+            # Batch rollback may drop a document before FAISS is durable.
+            # Keep its UUID until the event owner has verified cleanup.
+            content, metadata = self._aggregate_memory_entries(entries)
+            return await VectorRetriever(self.faiss_db, self.config).add_document(
+                content, metadata
+            )
         ids = await self.add_memory_entries_batch([entries])
         if len(ids) != 1:
             raise RuntimeError(f"expected one graph vector id, got {len(ids)}")

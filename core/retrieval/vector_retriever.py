@@ -164,7 +164,8 @@ class VectorRetriever:
 
         # 插入到Faiss向量库，同样截断过长内容防止 embedding token 超限
         _MAX_CONTENT_CHARS = 4000
-        insert_content = content
+        staged = bool(metadata.get("dream_stage"))
+        insert_content = " ".join(content.split()) if staged else content
         if len(insert_content) > _MAX_CONTENT_CHARS:
             from astrbot.api import logger as _logger
 
@@ -179,7 +180,12 @@ class VectorRetriever:
 
         # 无预计算向量且无需截断时，沿用宿主向量库的完整插入路径
         prefix = self.config.get("embedding_doc_prefix", "")
-        if not prefix and embedding is None and insert_content == content:
+        if (
+            not staged
+            and not prefix
+            and embedding is None
+            and insert_content == content
+        ):
             return await self.faiss_db.insert(content=content, metadata=metadata)
 
         # The document is the source of truth; only the embedding input is bounded.
@@ -205,7 +211,8 @@ class VectorRetriever:
         try:
             await storage.insert(vector, doc_id)
         except BaseException:
-            await asyncio.shield(self.faiss_db.delete(document_uuid))
+            if not staged:
+                await asyncio.shield(self.faiss_db.delete(document_uuid))
             raise
 
         return doc_id

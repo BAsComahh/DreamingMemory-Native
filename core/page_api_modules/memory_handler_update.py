@@ -310,26 +310,49 @@ class MemoryHandlerUpdateMixin:
             return self.utils.error("需要提供记忆 ID 列表")
 
         deleted_count = 0
-        failed_count = 0
         failed_ids: list[Any] = []
-
-        valid_ids: list[int] = []
+        valid_ids: dict[int, None] = {}
         for raw_id in memory_ids:
             try:
-                valid_ids.append(int(raw_id))
-            except Exception:
-                failed_count += 1
+                if type(raw_id) is not int and not (
+                    type(raw_id) is str and raw_id.isascii() and raw_id.isdecimal()
+                ):
+                    raise ValueError
+                key = int(raw_id)
+                if not 0 < key < 2**63:
+                    raise ValueError
+                valid_ids[key] = None
+            except ValueError:
                 failed_ids.append(raw_id)
 
+        total = len(valid_ids) + len(failed_ids)
+        report: dict[str, list[int]] = {}
         if valid_ids:
-            deleted_count = await memory_engine.batch_delete_memories(valid_ids)
+            try:
+                deleted_count = await memory_engine.batch_delete_memories(
+                    list(valid_ids), report=report
+                )
+            except Exception:
+                # Vector and SQL removal can already have taken effect.
+                # Do not retry, leak internal IDs, or claim a known outcome.
+                return self.utils.error(
+                    "批量删除中断，部分记忆可能已删除，请刷新列表核对"
+                )
+
+        # Missing and inaccessible IDs have identical responses. Never expose
+        # their individual IDs or distinguish them using a second lookup.
+        failed_ids.extend(report.get("active_event_ids", ()))
+        failed_ids.extend(report.get("cleanup_pending_ids", ()))
+        failed_count = total - deleted_count
 
         return self.utils.ok(
             {
+                **report,
                 "deleted_count": deleted_count,
                 "failed_count": failed_count,
-                "total": len(memory_ids),
+                "total": total,
                 "failed_ids": failed_ids,
+                "unavailable_count": failed_count - len(failed_ids),
             }
         )
 

@@ -23,6 +23,33 @@ class Recorder(once.Local):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("long_tails", [False, True])
+async def test_long_incompatible_run_cannot_evict_only_short_partner(
+    session, local_manager, long_tails
+):
+    plugin = session[0]
+    await once.w.activity(
+        plugin.initializer.conversation_manager.store, once.w.THREE - once.w.QUIET
+    )
+
+    def extra(prefix, n):
+        return [prefix * 398 + f"{j:02}" for j in range(n)] if long_tails else []
+
+    if long_tails:
+        await lab.insert(plugin, "s" * 101, *extra("S", 14))
+    first = ["a" * 110, *extra("A", 6)]
+    last = ["c" * 250, *extra("C", 6)]
+    await lab.insert(plugin, *first)
+    for n in range(20):
+        await lab.insert(plugin, f"{n:02}" + "b" * 298)
+    await lab.insert(plugin, *last)
+    planner = Recorder()
+    assert (await once.once(local_manager, planner))["status"] == "kept"
+    parts = [d["parts"] for d in planner.calls[0]]
+    assert first in parts and last in parts and len(parts) <= 20
+
+
+@pytest.mark.asyncio
 async def test_exact_utf8_budget_and_no_attempt_without_a_pair(session, local_manager):
     plugin = session[0]
     engine = plugin.initializer.memory_engine

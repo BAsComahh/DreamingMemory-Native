@@ -128,6 +128,26 @@ export function showToast(message, isError = false) {
   if (window.lmShowToast) window.lmShowToast(message, isError);
 }
 
+// A successful HTTP response can still mean every requested record was protected.
+export function deletionIssue(result, requested) {
+  const deleted = result?.deleted_count;
+  if (!Number.isInteger(deleted) || deleted < 0 || deleted > requested) {
+    return window.t("memory.deleteFailed");
+  }
+  if (deleted === requested) return null;
+  const reasons = [];
+  for (const [key, list] of [
+    ["delete.activeEvent", result.active_event_ids],
+    ["delete.cleanupPending", result.cleanup_pending_ids],
+  ]) {
+    if (Array.isArray(list) && list.length) reasons.push(window.t(key, list.join(", ")));
+  }
+  if (result.unavailable_count) reasons.push(window.t("delete.unavailable", result.unavailable_count));
+  // Older hosts may only provide a list of failed IDs.
+  if (!reasons.length && Array.isArray(result.failed_ids)) reasons.push(result.failed_ids.join(", "));
+  return window.t("delete.partialFailed", deleted, requested - deleted, reasons.join("\n"));
+}
+
 /**
  * 解包 Bridge API 响应
  *

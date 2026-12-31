@@ -75,10 +75,14 @@ class MemoryIndexWriter:
         try:
             await self.bm25_retriever.add_document(doc_id, content, metadata)
         except asyncio.CancelledError:
-            await asyncio.shield(self.vector_retriever.delete_document(doc_id))
+            # Offline stages have a durable owner. Removing their UUID here
+            # would strand a late BM25 commit without its cleanup witness.
+            if not metadata.get("dream_stage"):
+                await asyncio.shield(self.vector_retriever.delete_document(doc_id))
             raise
         except Exception:
-            await self.vector_retriever.delete_document(doc_id)
+            if not metadata.get("dream_stage"):
+                await self.vector_retriever.delete_document(doc_id)
             raise
 
         return doc_id

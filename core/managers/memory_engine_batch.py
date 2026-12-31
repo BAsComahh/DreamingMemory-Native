@@ -40,8 +40,15 @@ class MemoryBatchService(EngineService):
     _access_atom_update_pending: set[int]
     _access_flush_task: asyncio.Task | None
 
-    async def batch_delete_memories(self, memory_ids: list[int]) -> int:
-        """Batch delete multiple memories using bulk SQL operations."""
+    async def batch_delete_memories(
+        self,
+        memory_ids: list[int],
+        *,
+        report: dict[str, list[int]] | None = None,
+    ) -> int:
+        """Keep the count contract. Optionally describe this same deletion pass."""
+        if report is not None:
+            report.update(deleted_ids=[], active_event_ids=[], cleanup_pending_ids=[])
         if not memory_ids:
             return 0
 
@@ -63,7 +70,9 @@ class MemoryBatchService(EngineService):
 
         for i in range(0, len(memory_ids), sql_batch_size):
             batch = memory_ids[i : i + sql_batch_size]
-            pinned = await native_events.protected_ids(self.db_connection, batch)
+            pinned = await native_events.protected_ids(
+                self.db_connection, batch, report=report
+            )
             batch = [k for k in batch if k not in pinned]
             if not batch:
                 continue
@@ -110,6 +119,8 @@ class MemoryBatchService(EngineService):
                 batch_deleted = len(found_ids)
                 # 4. Batch delete graph artifacts and atoms
                 await self._delete_graph_and_atoms_for_batch(batch)
+                if report is not None:
+                    report["deleted_ids"].extend(found_ids)
             except asyncio.CancelledError:
                 raise
             except Exception:

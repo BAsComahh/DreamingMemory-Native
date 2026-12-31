@@ -87,6 +87,73 @@ test("batch delete reports the ids the backend failed on", async t => {
   assert.doesNotMatch(reported[0], /--$/);
 });
 
+test("batch delete distinguishes active and pending protection without naming unavailable IDs", async t => {
+  env(t);
+  globalThis.document = { getElementById: peekElement() };
+  const memoryState = state();
+  memoryState.memory.selectedIds = new Set([4, 5, 6, 99999]);
+  const reported = [], calls = [];
+  const page = new MemoryPage(memoryState, {
+    post: async (...args) => {
+      calls.push(args);
+      return {
+        deleted_count: 1, deleted_ids: [4], failed_count: 3, failed_ids: [5, 6],
+        active_event_ids: [5], cleanup_pending_ids: [6], unavailable_count: 1,
+      };
+    },
+  }, { open() {}, close() {}, showConfirmDialog: async () => true });
+  page.updateFeedback = () => {};
+  page.updateSelectionControls = () => {};
+  page.fetch = async () => {};
+  globalThis.window.lmShowToast = message => reported.push(message);
+  await page.deleteSelected();
+  assert.deepEqual(calls, [
+    ["memories/batch-delete", { memory_ids: [4, 5, 6, 99999] }, { retries: 0 }],
+  ]);
+  assert.equal(reported.length, 1);
+  assert.match(reported[0], /delete\.partialFailed 1 3/);
+  assert.match(reported[0], /delete\.activeEvent 5/);
+  assert.match(reported[0], /delete\.cleanupPending 6/);
+  assert.match(reported[0], /delete\.unavailable 1/);
+  assert.doesNotMatch(reported[0], /99999/);
+});
+
+for (const [name, result, expected] of [
+  ["success", { deleted_count: 1 }, "memory.deleted"],
+  ["active event", { deleted_count: 0, active_event_ids: [7] }, "delete.activeEvent 7"],
+  ["pending cleanup", { deleted_count: 0, cleanup_pending_ids: [7] }, "delete.cleanupPending 7"],
+  ["unavailable", { deleted_count: 0, unavailable_count: 1 }, "delete.unavailable 1"],
+  ["invalid count", { deleted_count: "1" }, "memory.deleteFailed"],
+  ["error", new Error("interrupted"), "interrupted"],
+]) {
+  test("detail delete / " + name, async t => {
+    env(t);
+    globalThis.document = { getElementById: peekElement() };
+    const calls = [], toasts = [];
+    let closes = 0, refreshes = 0;
+    const panel = new PeekPanel({ _detailCache: detail() }, {
+      post: async (...args) => {
+        calls.push(args);
+        if (result instanceof Error) throw result;
+        return result;
+      },
+    });
+    panel.showConfirmDialog = async () => true;
+    panel.close = () => { closes++; };
+    window.lmShowToast = (message, error) => toasts.push({ message, error });
+    window.lmRefreshMemories = async () => { refreshes++; };
+    await panel.deleteSingleMemory(7);
+    const success = name === "success";
+    assert.equal(toasts.length, 1);
+    assert.ok(toasts[0].message.includes(expected), toasts[0].message);
+    assert.equal(toasts[0].error, !success);
+    if (!success) assert.equal(document.getElementById("peek-body").textContent, toasts[0].message);
+    assert.equal(closes, Number(success));
+    assert.equal(refreshes, Number(success));
+    assert.deepEqual(calls, [["memories/batch-delete", { memory_ids: [7] }, { retries: 0 }]]);
+  });
+}
+
 function detail(overrides) {
   return {
     memory_id: 7, summary: "summary", text: "summary", memory_type: "FACT", status: "active",

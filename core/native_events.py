@@ -16,7 +16,7 @@ from ..storage import organize_store
 from ..storage.sqlite_connection import BUSY_TIMEOUT_MS
 from . import dreaming
 from . import organize_atoms as atoms
-from .memory_scope import adapter_visible, plugin_origin_sql
+from .memory_scope import adapter_sql, adapter_visible, plugin_origin_sql
 from .utils.formatting import _MAX_INJECTION_ENTRY_CHARS, _compact_injection_text
 
 # No copies of text in the receipt. Names in this table describe an exact
@@ -116,32 +116,42 @@ async def rebuilding(engine, path):
             engine._event_rebuilds -= 1
 
 
-async def protected_ids(db, ids):
+async def protected_ids(db, ids, *, report=None):
     """Exclude active sources and outputs before destructive legacy operations."""
     if db is None or not ids:
         return set()
     slots = ",".join("?" for _ in ids)
+    ownership, params = adapter_sql("d.metadata")
     staged = set()
     if await db.execute_fetchall(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='livingmemory_event_stages'"
     ):
-        staged = {
-            int(r[0])
-            for r in await db.execute_fetchall(
-                f"SELECT memory_id FROM livingmemory_event_stages WHERE memory_id IN ({slots})",
-                tuple(ids),
+        rows = await db.execute_fetchall(
+            f"SELECT s.memory_id, (d.doc_id=s.uid AND {ownership}) "
+            "FROM livingmemory_event_stages s LEFT JOIN documents d ON d.id=s.memory_id "
+            f"WHERE s.memory_id IN ({slots})",
+            (*params, *ids),
+        )
+        staged = {int(r[0]) for r in rows}
+        if report is not None:
+            report["cleanup_pending_ids"].extend(
+                int(k) for k, visible in rows if visible
             )
-        }
     if not await db.execute_fetchall(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='livingmemory_event_merges'"
     ):
         return staged
     rows = await db.execute_fetchall(
-        f"SELECT d.id FROM documents d JOIN livingmemory_event_merges b "
+        f"SELECT d.id,b.undone,({ownership}) FROM documents d JOIN livingmemory_event_merges b "
         f"ON b.request=json_extract(d.metadata,'$.dream_event') "
         f"WHERE d.id IN ({slots}) AND (b.undone=0 OR json_type(b.manifest,'$.cleanup') IS NOT NULL)",
-        tuple(ids),
+        (*params, *ids),
     )
+    if report is not None:
+        for key, undone, visible in rows:
+            if visible and key not in staged:
+                field = "cleanup_pending_ids" if undone else "active_event_ids"
+                report[field].append(int(key))
     return staged | {int(r[0]) for r in rows}
 
 
@@ -223,7 +233,9 @@ def dream_preview(
     """Count eligible parents, not fragments. Never sample other scopes to fill a page."""
     scope = atoms.atom_scope(origin, persona)
     receipts = _exists(db)
-    if pending(db, scope):
+    # Any unresolved stage reserves numeric ids in the shared indexes. Do not
+    # spend another scope's daily attempt while reserve() would refuse it.
+    if pending(db):
         return {"status": "maintenance"}, None
     if (
         receipts

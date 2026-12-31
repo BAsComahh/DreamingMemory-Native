@@ -167,6 +167,7 @@ class PageBudget:
         self.current = {}
         self.reviewed = []
         self.waiting = deque(maxlen=20)
+        self.shortest = {}
 
     def _take(self, key, parent, size, reviewed):
         if (
@@ -193,8 +194,12 @@ class PageBudget:
             self._take(key, parent, size, reviewed)
             return
         # A large first document must not pin every future day to a singleton.
-        # Keep at most one lookback page while looking for the first viable pair.
-        for k, p, cost, options in self.waiting:
+        # One short anchor for each remainder count, plus one rolling page.
+        # The absolute shortest fact may require too many standalone outputs.
+        candidates = {entry[0]: entry for entry in self.waiting}
+        for _, entry in self.shortest.values():
+            candidates.setdefault(entry[0], entry)
+        for k, p, cost, options in candidates.values():
             if (
                 size + cost <= self.remaining
                 and len(parent.facts) + len(p.facts) <= self.refs
@@ -206,9 +211,16 @@ class PageBudget:
                     if other != k:
                         self._take(other, source, charge, False)
                 self.waiting.clear()
+                self.shortest.clear()
                 return
         if not reviewed:
-            self.waiting.append((key, parent, size, anchors))
+            entry = (key, parent, size, anchors)
+            self.waiting.append(entry)
+
+            for _, width, extra in anchors:
+                rank = (width, size)
+                if extra not in self.shortest or rank < self.shortest[extra][0]:
+                    self.shortest[extra] = (rank, entry)
 
     def check(self, page):
         """Check the exact payload before admission, independently of estimated costs."""
