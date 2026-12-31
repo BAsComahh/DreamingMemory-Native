@@ -225,8 +225,9 @@ async def _undo(engine, batch, origin, persona):
 class _Decision:
     """One exclusive-host review. No locks are held while waiting for the planner."""
 
-    def __init__(self, api, page, clock, startup):
+    def __init__(self, api, page, clock, startup, planner):
         self.api = api
+        self.planner = planner
         self.page = page
         self.clock = clock
         self.startup = startup
@@ -240,6 +241,7 @@ class _Decision:
         now = self.clock()
         if (
             self.cancelled.is_set()
+            or getattr(self.planner, "livingmemory_offline", None) is not True
             or api._closed
             or api._engine._events_stopping
             or api._engine._event_session is not api
@@ -465,7 +467,7 @@ class OfflineEvents:
         page = await self._page(clock(), startup, None, automatic=True)
         if page["status"] != "ready":
             return page
-        decision = _Decision(self, page, clock, startup)
+        decision = _Decision(self, page, clock, startup, planner)
         payload = dreaming.prompt(page)
         try:
             prior = await self._run(
@@ -475,8 +477,6 @@ class OfflineEvents:
                 return {"status": prior}
             self._check()
             decision.check()
-            if getattr(planner, "livingmemory_offline", None) is not True:
-                raise PermissionError("Offline decision provider changed")
             # A provider may catch cancellation and return a late decision.
             # Wait for readiness separately so that it cannot suppress ours.
             task = asyncio.ensure_future(planner(payload))

@@ -289,6 +289,7 @@ def dream_preview(
     page = {"status": "ready", **_items(*_ordered(scope, current))}
     if automatic:
         page["reviewed"] = [k for k, _ in bridges]
+        page["review_keys"] = [dreaming.review_key(p) for p in current.values()]
     return page, atoms.earliest(current)
 
 

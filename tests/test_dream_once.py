@@ -44,6 +44,34 @@ async def once(api, planner, day=0):
     return await api.dream_once(planner, clock=lambda: w.THREE + day * DAY)
 
 
+async def test_only_extending_ttl_does_not_pay_twice(session, local_manager):
+    plugin = session[0]
+    ids = await start(plugin)
+    engine = plugin.initializer.memory_engine
+    planner = Local()
+    assert (await once(local_manager, planner))["status"] == "kept"
+    before = await local_manager.preview(ids)
+    atom = (await engine.atom_store.get_by_parent(ids[0]))[0]
+    await engine.atom_store.reinforce(atom.atom_id)
+    assert (await local_manager.preview(ids))["revision"] != before["revision"]
+    assert (await once(local_manager, planner, 1))["status"] == "unchanged"
+    assert len(planner.calls) == 1
+
+
+async def test_revoked_offline_planner_drops_late_answer(session, local_manager):
+    plugin = session[0]
+    ids = await start(plugin)
+
+    class Lost(Local):
+        async def __call__(self, payload):
+            self.livingmemory_offline = False
+            return LINK
+
+    assert (await once(local_manager, Lost()))["status"] == "changed"
+    assert await native.active(plugin.initializer.memory_engine) == set(ids)
+    assert (await once(local_manager, Local(), 1))["status"] == "kept"
+
+
 async def test_skip_reviewed_prefix_and_do_not_send_same_input_daily(
     session, local_manager
 ):

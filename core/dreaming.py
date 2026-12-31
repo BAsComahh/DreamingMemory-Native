@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+from . import organize_atoms as atoms
+
 
 class Changed(Exception):
     """The reviewed input or the exclusive maintenance window changed."""
@@ -43,6 +45,12 @@ def claim(db, scope, day, ticket):
     return None
 
 
+def review_key(parent):
+    # Extending a live fact's TTL alone changes the write revision, not what
+    # the planner saw. Expired facts disappear from the list entirely.
+    return atoms._digest([f.stamp for f in parent.facts])
+
+
 def seen_reader(db, scope):
     if not db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='livingmemory_dream_seen'"
@@ -53,7 +61,7 @@ def seen_reader(db, scope):
         return (
             db.execute(
                 "SELECT 1 FROM livingmemory_dream_seen WHERE scope=? AND version=?",
-                (scope, p.version),
+                (scope, review_key(p)),
             ).fetchone()
             is not None
         )
@@ -74,7 +82,7 @@ def finish(db, scope, page):
         raise Changed
     db.executemany(
         "INSERT OR IGNORE INTO livingmemory_dream_seen(scope,version) VALUES(?,?)",
-        [(scope, item["version"]) for item in page["items"]],
+        [(scope, key) for key in page["review_keys"]],
     )
 
 
