@@ -6,6 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
+        本页公开可见。只使用虚构示例，请勿粘贴私聊、记忆、账号、配置、密钥或原始日志。
         欢迎提问！我们很乐意帮助你解决问题。
 
   - type: textarea
@@ -26,15 +27,6 @@ body:
         - 你想实现什么功能？
         - 已经尝试了什么方法？
         - 遇到了什么困难？
-
-  - type: textarea
-    id: config
-    attributes:
-      label: ⚙️ 配置信息
-      description: 如果相关，请提供你的配置信息（请隐藏敏感信息）
-      placeholder: |
-        例如：metadata.yaml 或配置文件的相关部分
-      render: yaml
 
   - type: dropdown
     id: documentation

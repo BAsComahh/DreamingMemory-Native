@@ -1,3 +1,5 @@
+Use synthetic examples only. Exclude real chats, identifiers, credentials, database files and raw logs.
+
 ## Summary
 
 - 

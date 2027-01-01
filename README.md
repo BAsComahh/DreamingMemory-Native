@@ -1,3 +1,5 @@
+> **[Dreaming Memory 开发版](.github/README.md)** · 以下为 LivingMemory 上游说明。此分支仅供离线测试，与原版共享插件标识，请勿按下文安装或覆盖现用实例。
+
 <p align="center">
   <strong>中文</strong> · <a href="README_en.md">English</a> · <a href="README_ru.md">Русский</a>
 </p>

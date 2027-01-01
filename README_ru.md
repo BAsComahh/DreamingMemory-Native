@@ -1,3 +1,5 @@
+> **[Dreaming Memory](.github/README.md)** · Ниже приведена документация LivingMemory. У экспериментальной версии тот же идентификатор плагина. Используйте только изолированную тестовую среду. Не заменяйте рабочую установку.
+
 <p align="center">
   <a href="README.md">中文</a> · <a href="README_en.md">English</a> · <strong>Русский</strong>
 </p>

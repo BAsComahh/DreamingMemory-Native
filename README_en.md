@@ -1,3 +1,5 @@
+> **[Dreaming Memory development branch](.github/README.md)** · The upstream LivingMemory guide follows. This experimental branch uses the same plugin ID. Use an isolated test host only. Do not install over a live instance.
+
 <p align="center">
   <a href="README.md">中文</a> · <strong>English</strong> · <a href="README_ru.md">Русский</a>
 </p>
